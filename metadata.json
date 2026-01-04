@@ -1,0 +1,9 @@
+{
+  "name": "Orbit",
+  "description": "High-performance real-time chat and voice collaboration platform featuring glassmorphism UI, WebRTC video/audio stages, and channel-based architecture.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "display-capture"
+  ]
+}

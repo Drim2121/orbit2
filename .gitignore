@@ -1,0 +1,31 @@
+# deps/build
+node_modules/
+dist/
+.vite/
+.cache/
+
+# env/secrets
+.env
+server/.env
+*.local
+
+# runtime data (test accounts/messages)
+server/data/
+server/uploads/
+uploads/
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# runtime data / test data
+server/users.json
+server/data/
+server/uploads/
+uploads/
+*.log
+
+# env files
+server/.env
+.env

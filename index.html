@@ -1,0 +1,157 @@
+
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Orbit | Team Collaboration</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <script>
+      tailwind.config = {
+        theme: {
+          extend: {
+            fontFamily: {
+              sans: ['Inter', 'sans-serif'],
+            },
+            colors: {
+              orbit: {
+                900: 'var(--orbit-900)',
+                800: 'var(--orbit-800)',
+                700: 'var(--orbit-700)',
+                600: 'var(--orbit-600)',
+                500: 'var(--orbit-500)',
+                accent: 'var(--orbit-accent)',
+                accentHover: 'var(--orbit-accent-hover)',
+                danger: '#EF4444',
+                success: '#10B981',
+              }
+            },
+            backdropBlur: {
+              xs: '2px',
+            }
+          }
+        }
+      }
+    </script>
+    <style>
+      :root {
+        --orbit-900: #0B0C15;
+        --orbit-800: #13141F;
+        --orbit-700: #1C1E2D;
+        --orbit-600: #2A2D3E;
+        --orbit-500: #4F546C;
+        --orbit-accent: #6366F1;
+        --orbit-accent-hover: #4F46E5;
+        --text-primary: #E2E8F0;
+        --text-muted: #94A3B8;
+      }
+
+      body.theme-light {
+        --orbit-900: #F3F4F6;
+        --orbit-800: #FFFFFF;
+        --orbit-700: #E5E7EB;
+        --orbit-600: #DBEAFE;
+        --orbit-500: #6B7280;
+        --orbit-accent: #3B82F6;
+        --orbit-accent-hover: #2563EB;
+        --text-primary: #111827;
+        --text-muted: #4B5563;
+      }
+
+      body.theme-midnight {
+        --orbit-900: #020205;
+        --orbit-800: #08080E;
+        --orbit-700: #0F0F1A;
+        --orbit-600: #18182B;
+        --orbit-500: #303055;
+        --orbit-accent: #00D1FF;
+        --orbit-accent-hover: #00B4DB;
+        --text-primary: #FFFFFF;
+        --text-muted: #707090;
+      }
+
+      body {
+        background-color: var(--orbit-900);
+        color: var(--text-primary);
+        overflow: hidden;
+        transition: background-color 0.3s ease, color 0.3s ease;
+      }
+
+      /* Light Theme Text Overrides for Contrast */
+      body.theme-light .text-white { color: #111827; }
+      body.theme-light .text-gray-400 { color: #4B5563; }
+      body.theme-light .text-gray-500 { color: #6B7280; }
+      body.theme-light .text-gray-300 { color: #374151; }
+      
+      /* Revert text color for specific colored backgrounds in light mode */
+      body.theme-light .bg-orbit-accent .text-white,
+      body.theme-light .hover\:bg-orbit-accent:hover .text-white,
+      body.theme-light .bg-red-500 .text-white,
+      body.theme-light .bg-red-600 .text-white,
+      body.theme-light .bg-green-500 .text-white,
+      body.theme-light .bg-green-600 .text-white,
+      body.theme-light .bg-black .text-white,
+      body.theme-light .bg-orbit-600 .text-white {
+        color: #ffffff;
+      }
+
+      ::-webkit-scrollbar { width: 8px; height: 8px; }
+      ::-webkit-scrollbar-track { background: transparent; }
+      ::-webkit-scrollbar-thumb { background: var(--orbit-600); border-radius: 4px; }
+      ::-webkit-scrollbar-thumb:hover { background: var(--orbit-500); }
+
+      .glass-panel {
+        background: rgba(var(--glass-bg, 19, 20, 31), 0.7);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        border: 1px solid rgba(255, 255, 255, 0.05);
+      }
+      
+      body.theme-light .glass-panel {
+        background: rgba(255, 255, 255, 0.8);
+        border: 1px solid rgba(0, 0, 0, 0.05);
+      }
+
+      /* CORE ANIMATIONS */
+      @keyframes rainbow-glow {
+        0% { box-shadow: inset 0 0 0 3px #ff0000, 0 0 15px #ff0000; }
+        100% { box-shadow: inset 0 0 0 3px #ff00ff, 0 0 15px #ff00ff; }
+      }
+      .anim-rainbow { animation: rainbow-glow 3s linear infinite; }
+
+      @keyframes pulse-red {
+        0% { box-shadow: inset 0 0 0 3px #ef4444, 0 0 5px #ef4444; }
+        50% { box-shadow: inset 0 0 0 3px #ef4444, 0 0 25px #ef4444; }
+        100% { box-shadow: inset 0 0 0 3px #ef4444, 0 0 5px #ef4444; }
+      }
+      .anim-pulse-red { animation: pulse-red 2s ease-in-out infinite; }
+
+      @keyframes banner-move {
+        0% { background-position: 0% 50%; }
+        50% { background-position: 100% 50%; }
+        100% { background-position: 0% 50%; }
+      }
+      .anim-banner-slide { animation: banner-move 10s ease infinite; background-size: 200% 200% !important; }
+
+      .mic-meter-bar { transition: width 0.05s ease-out; }
+    </style>
+    <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.2.0",
+        "react-dom": "https://esm.sh/react-dom@18.2.0",
+        "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+        "react/": "https://esm.sh/react@18.2.0/",
+        "react-dom/": "https://esm.sh/react-dom@18.2.0/"
+      }
+    }
+    </script>
+    <script type="module" src="./index.tsx"></script>
+  <link rel="stylesheet" href="/index.css">
+</head>
+  <body>
+    <div id="root"></div>
+  <script type="module" src="/index.tsx"></script>
+</body>
+</html>

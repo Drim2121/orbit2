@@ -1,0 +1,55 @@
+import React, { useEffect, useRef, useState } from 'react';
+
+type LazyImageProps = {
+  src: string;
+  alt?: string;
+  className?: string;
+  imgClassName?: string;
+  onClick?: () => void;
+};
+
+export const LazyImage: React.FC<LazyImageProps> = ({ src, alt, className, imgClassName, onClick }) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [isVisible, setIsVisible] = useState(false);
+  const [isLoaded, setIsLoaded] = useState(false);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setIsVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            setIsVisible(true);
+            observer.disconnect();
+          }
+        });
+      },
+      { rootMargin: '200px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div ref={containerRef} className={className}>
+      {!isLoaded && (
+        <div className={`${imgClassName || ''} bg-orbit-800/60 animate-pulse rounded-lg`} />
+      )}
+      {isVisible && (
+        <img
+          src={src}
+          alt={alt || ''}
+          loading="lazy"
+          onLoad={() => setIsLoaded(true)}
+          onClick={onClick}
+          className={`${imgClassName || ''} ${isLoaded ? 'opacity-100' : 'opacity-0'} transition-opacity`}
+        />
+      )}
+    </div>
+  );
+};
