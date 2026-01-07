@@ -5,13 +5,16 @@
   "type": "module",
   "scripts": {
     "dev": "node index.js",
-    "start": "node index.js"
+    "start": "node index.js",
+    "load:test": "node scripts/loadTest.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
     "dotenv": "^17.2.3",
     "express": "^4.19.2",
+    "livekit-server-sdk": "^2.5.1",
     "multer": "^2.0.2",
+    "sqlite3": "^5.1.7",
     "socket.io": "^4.8.1"
   }
 }

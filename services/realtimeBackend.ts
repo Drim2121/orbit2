@@ -1,5 +1,5 @@
 import { io, Socket } from 'socket.io-client';
-import type { MessageAttachment, MusicState, NewsPost, Server, ShopCategory, ShopCollection, ShopItem, ShopState, ShopStateItem, User } from '../types';
+import type { Channel, MessageAttachment, MusicState, NewsPost, Server, ShopCategory, ShopCollection, ShopItem, ShopState, ShopStateItem, User } from '../types';
 import { ChannelType } from '../types';
 import { backend as mockBackend } from './mockBackend';
 
@@ -43,6 +43,8 @@ const channelSubscriptions = new Map<string, number>();
 const voiceParticipants = new Map<string, Map<string, CachedParticipant>>();
 const voiceSessionStarts = new Map<string, number>();
 const voiceMusicStates = new Map<string, MusicState>();
+const voiceSpeakingStates = new Map<string, boolean>();
+const voiceCounts = new Map<string, number>();
 const cachedServersByUserId = new Map<string, Server[]>();
 const userCache = new Map<string, User>();
 const pendingUserFetches = new Map<string, Promise<User | null>>();
@@ -54,6 +56,7 @@ let pendingShopStateFetch: Promise<ShopState> | null = null;
 
 let socket: Socket | null = null;
 let currentUser: User | null = null;
+const inflightMessages = new Map<string, Promise<any>>();
 let currentVoiceChannelId: string | null = null;
 let loggedApiBase: string | null = null;
 let unloadHandlersAttached = false;
@@ -148,6 +151,7 @@ const refreshCachedServersWithVoiceParticipants = () => {
 };
 
 const emitServersUpdated = () => emitter.emit('serversUpdated', null);
+const emitChannelsUpdated = (payload: any) => emitter.emit('channelsUpdated', payload || null);
 
 const mapCollectionToCategory = (collection: ShopCollection): ShopCategory => ({
   id: collection.id,
@@ -233,7 +237,6 @@ const getApiBaseUrl = (): string => {
 
   const url = (fromEnv && String(fromEnv).trim()) ? String(fromEnv).trim() : 'http://localhost:3001';
   if (loggedApiBase !== url) {
-    console.info('[realtimeBackend] API base:', url);
     loggedApiBase = url;
   }
   return url;
@@ -242,8 +245,14 @@ const getApiBaseUrl = (): string => {
 const apiRequest = async <T>(path: string, options: RequestInit = {}): Promise<T> => {
   const base = getApiBaseUrl();
   const url = `${base}${path}`;
+  const method = (options.method || 'GET').toUpperCase();
+  const headers = new Headers(options.headers || {});
+  const shouldSendJson = method !== 'GET' && method !== 'HEAD' && options.body !== undefined;
+  if (shouldSendJson && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    headers,
     credentials: 'include',
     ...options
   });
@@ -260,6 +269,12 @@ const apiRequest = async <T>(path: string, options: RequestInit = {}): Promise<T
   }
 
   return res.json();
+};
+
+const getDevStatsHeaders = () => {
+  const v = import.meta.env as any;
+  const token = (v.VITE_DEV_ADMIN_TOKEN as string | undefined) || '';
+  return token ? { 'x-dev-admin-token': token } : {};
 };
 
 const ensureLocalUser = (user: User, password?: string) => {
@@ -301,7 +316,9 @@ const ensureSocket = (): Socket | null => {
   const url = getSignalingUrl();
 
   // Helpful dev log so you instantly see which URL is used
-  console.info('[realtimeBackend] connecting socket.io to:', url);
+  if (import.meta.env.DEV) {
+    console.info('[realtimeBackend] connecting socket.io to:', url);
+  }
 
   socket = io(url, {
     withCredentials: true,
@@ -332,6 +349,7 @@ const ensureSocket = (): Socket | null => {
 
     if (currentUser?.id) {
       socket?.emit('auth:identify', { userId: currentUser.id });
+      socket?.emit('stats:identify', { userId: currentUser.id });
     }
 
     refreshShopState().catch((err: any) => {
@@ -358,12 +376,45 @@ const ensureSocket = (): Socket | null => {
     if (currentUser && user.id === currentUser.id) {
       currentUser = user;
     }
-    emitter.emit('serversUpdated', null);
+    emitter.emit('userUpdated', user);
   });
 
   socket.on('serversUpdated', () => {
     refreshCachedServersWithVoiceParticipants();
     emitter.emit('serversUpdated', null);
+  });
+
+  socket.on('channelsUpdated', (payload: { serverId?: string; channelId?: string; action?: string; channel?: Channel }) => {
+    const { serverId, channelId, action, channel } = payload || {};
+    if (serverId && action) {
+      for (const [userId, servers] of cachedServersByUserId.entries()) {
+        const next = servers.map((server) => {
+          if (server.id !== serverId) return server;
+          const existingChannels = Array.isArray(server.channels) ? server.channels : [];
+          if (action === 'create' && channel) {
+            if (existingChannels.some((c) => c.id === channel.id)) return server;
+            return { ...server, channels: [...existingChannels, channel] };
+          }
+          if (action === 'update' && channelId) {
+            return {
+              ...server,
+              channels: existingChannels.map((c) => (c.id === channelId ? { ...c, ...channel } : c))
+            };
+          }
+          if (action === 'delete' && channelId) {
+            return { ...server, channels: existingChannels.filter((c) => c.id !== channelId) };
+          }
+          return server;
+        });
+        cachedServersByUserId.set(userId, next);
+      }
+      refreshCachedServersWithVoiceParticipants();
+    }
+    if (import.meta.env.DEV) {
+      console.info('[realtimeBackend] channelsUpdated', action, channelId || '');
+    }
+    emitChannelsUpdated(payload);
+    emitServersUpdated();
   });
 
   socket.on('shopUpdated', () => {
@@ -377,6 +428,10 @@ const ensureSocket = (): Socket | null => {
     emitter.emit('newsUpdated', payload || null);
   });
 
+  socket.on('feedbackUpdated', (payload: any) => {
+    emitter.emit('feedbackUpdated', payload || null);
+  });
+
   // --- Voice events ---
   socket.on('voice:joined', (payload: { channelId: string; participants: CachedParticipant[]; sessionStart: number }) => {
     const { channelId, participants, sessionStart } = payload;
@@ -388,6 +443,7 @@ const ensureSocket = (): Socket | null => {
       updateParticipant(channelId, p.user, p.state || {});
     });
 
+    voiceCounts.set(channelId, participants.length);
     voiceSessionStarts.set(channelId, sessionStart);
     refreshCachedServersWithVoiceParticipants();
     emitServersUpdated();
@@ -395,12 +451,14 @@ const ensureSocket = (): Socket | null => {
 
   socket.on('voice:peer-joined', (payload: { channelId: string; user: User; state?: VoicePeerState }) => {
     updateParticipant(payload.channelId, payload.user, payload.state);
+    voiceCounts.set(payload.channelId, getVoiceUsersForChannel(payload.channelId).length);
     refreshCachedServersWithVoiceParticipants();
     emitServersUpdated();
   });
 
   socket.on('voice:peer-left', (payload: { channelId: string; userId: string }) => {
     removeParticipant(payload.channelId, payload.userId);
+    voiceCounts.set(payload.channelId, getVoiceUsersForChannel(payload.channelId).length);
     refreshCachedServersWithVoiceParticipants();
     emitServersUpdated();
   });
@@ -416,6 +474,20 @@ const ensureSocket = (): Socket | null => {
       refreshCachedServersWithVoiceParticipants();
       emitServersUpdated();
     }
+  });
+
+  socket.on('voiceUpdated', (payload: { channelId: string; count: number }) => {
+    if (!payload?.channelId) return;
+    const count = Math.max(0, Number(payload.count) || 0);
+    if (count === 0) {
+      voiceCounts.delete(payload.channelId);
+    } else {
+      voiceCounts.set(payload.channelId, count);
+    }
+    if (import.meta.env.DEV) {
+      console.info('[realtimeBackend] voiceUpdated', `channelId=${payload.channelId}`, `count=${count}`);
+    }
+    emitter.emit('voiceUpdated', payload);
   });
 
   // --- Music events ---
@@ -483,10 +555,19 @@ const subscribe = (event: string, cb: Listener) => {
   if (event === 'serversUpdated') {
     ensureSocket();
   }
+  if (event === 'channelsUpdated') {
+    ensureSocket();
+  }
+  if (event === 'voiceUpdated') {
+    ensureSocket();
+  }
   if (event === 'shopUpdated') {
     ensureSocket();
   }
   if (event === 'newsUpdated') {
+    ensureSocket();
+  }
+  if (event === 'feedbackUpdated') {
     ensureSocket();
   }
 
@@ -511,6 +592,7 @@ const setCurrentUser = (user: User) => {
   const sock = ensureSocket();
   if (sock?.connected) {
     sock.emit('auth:identify', { userId: user.id });
+    sock.emit('stats:identify', { userId: user.id });
   }
   refreshShopState().catch((err: any) => {
     console.warn('[realtimeBackend] setCurrentUser shop fetch failed:', err?.message || err);
@@ -525,6 +607,7 @@ const register = async (username: string, password?: string) => {
     });
     ensureLocalUser(user, password);
     currentUser = user;
+    emitStatsIdentify(user.id);
     return user;
   } catch (err: any) {
     console.warn('[realtimeBackend] register failed:', err?.message || err);
@@ -540,6 +623,7 @@ const login = async (username: string, password?: string) => {
     });
     ensureLocalUser(user, password);
     currentUser = user;
+    emitStatsIdentify(user.id);
     return user;
   } catch (err: any) {
     console.warn('[realtimeBackend] login failed:', err?.message || err);
@@ -556,6 +640,7 @@ const sessionResume = async (userId: string) => {
     if (user) {
       ensureLocalUser(user);
       currentUser = user;
+      emitStatsIdentify(user.id);
     }
     return user;
   } catch (err: any) {
@@ -594,7 +679,46 @@ const getUserById = async (id: string) => {
     return user;
   } catch (err: any) {
     console.warn('[realtimeBackend] getUserById fallback:', err?.message || err);
-    return mockBackend.getUserById(id);
+    const store = mockBackend as any;
+    const list = store?.users as any[] | undefined;
+    const cached = Array.isArray(list) ? list.find((u) => u.id === id) : null;
+    if (cached) return cached as User;
+    return {
+      id,
+      username: 'Unknown',
+      discriminator: '0000',
+      status: 'OFFLINE',
+      lastActiveAt: new Date().toISOString(),
+      avatarUrl: `https://ui-avatars.com/api/?name=Unknown&background=64748b&color=fff&size=256`,
+      friends: [],
+      pendingServerInvitations: [],
+      dmChannelIds: [],
+      coins: 0,
+      inventory: [],
+      level: 1,
+      xp: 0,
+      badges: [],
+      stats: {
+        totalTimeSeconds: 0,
+        messagesSent: 0,
+        voiceTimeSeconds: 0
+      },
+      unlockedAchievementIds: [],
+      isDeveloper: false,
+      settings: {
+        nickname: 'Unknown',
+        microphoneId: '',
+        audioOutputId: '',
+        pushToTalkKey: '',
+        toggleMuteKey: '',
+        theme: 'dark',
+        language: 'en',
+        autoSensitivity: true,
+        sensitivityThreshold: 0,
+        soundEnabled: true,
+        noiseSuppression: true
+      }
+    } as User;
   }
 };
 
@@ -814,21 +938,56 @@ const deleteChannel = async (serverId: string, channelId: string) => {
   }
 };
 
-const getMessages = async (channelId: string) => {
-  try {
-    return await apiRequest(`/channels/${channelId}/messages`);
-  } catch (err: any) {
-    console.warn('[realtimeBackend] getMessages failed:', err?.message || err);
-    return mockBackend.getMessages(channelId);
-  }
+const getMessages = async (channelId: string, opts?: { limit?: number; before?: string | number | null }) => {
+  const params = new URLSearchParams();
+  if (opts?.limit) params.set('limit', String(opts.limit));
+  if (opts?.before) params.set('before', String(opts.before));
+  const suffix = params.toString() ? `?${params.toString()}` : '';
+  const key = `${channelId}:${suffix}`;
+  const existing = inflightMessages.get(key);
+  if (existing) return existing;
+  const promise = (async () => {
+    try {
+      const data = await apiRequest(`/channels/${channelId}/messages${suffix}`);
+      if (data && Array.isArray(data.messages)) {
+        return data;
+      }
+      return { messages: Array.isArray(data) ? data : [], nextCursor: null };
+    } catch (err: any) {
+      console.warn('[realtimeBackend] getMessages failed:', err?.message || err);
+      return mockBackend.getMessages(channelId, opts);
+    } finally {
+      inflightMessages.delete(key);
+    }
+  })();
+  inflightMessages.set(key, promise);
+  return promise;
 };
 
 const sendMessage = async (channelId: string, authorId: string, content: string, attachments?: Array<string | MessageAttachment>, replyToId?: string) => {
   try {
-    return await apiRequest(`/channels/${channelId}/messages`, {
+    const base = getApiBaseUrl();
+    const res = await fetch(`${base}/channels/${channelId}/messages`, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({ authorId, content, attachments, replyToId })
     });
+    if (!res.ok) {
+      let payload: any = null;
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+      const code = payload?.code || payload?.error || `HTTP_${res.status}`;
+      const error: any = new Error(code);
+      error.code = code;
+      if (payload?.retryAfterMs) error.retryAfterMs = payload.retryAfterMs;
+      if (payload?.mutedUntil) error.mutedUntil = payload.mutedUntil;
+      throw error;
+    }
+    return res.json();
   } catch (err: any) {
     console.warn('[realtimeBackend] sendMessage failed:', err?.message || err);
     throw err;
@@ -1144,6 +1303,60 @@ const deleteNewsPost = async (id: string) => {
   }
 };
 
+const listFeedback = async (params: {
+  type?: string | null;
+  status?: string | null;
+  q?: string | null;
+  limit?: number;
+  offset?: number;
+  sort?: 'new' | 'old';
+}) => {
+  const query = new URLSearchParams();
+  if (params?.type) query.set('type', params.type);
+  if (params?.status) query.set('status', params.status);
+  if (params?.q) query.set('q', params.q);
+  if (params?.limit) query.set('limit', String(params.limit));
+  if (params?.offset) query.set('offset', String(params.offset));
+  if (params?.sort) query.set('sort', params.sort);
+  const qs = query.toString();
+  return apiRequest(`/api/feedback${qs ? `?${qs}` : ''}`);
+};
+
+const createFeedback = async (payload: { userId: string; type: string; title: string; body: string }) => {
+  return apiRequest('/api/feedback', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+};
+
+const updateFeedbackStatus = async (id: string, payload: { userId: string; status: string }) => {
+  return apiRequest(`/api/feedback/${id}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload)
+  });
+};
+
+const deleteFeedback = async (id: string, payload: { userId: string }) => {
+  return apiRequest(`/api/feedback/${id}`, {
+    method: 'DELETE',
+    body: JSON.stringify(payload)
+  });
+};
+
+const addFeedbackComment = async (id: string, payload: { userId: string; body: string }) => {
+  return apiRequest(`/api/feedback/${id}/comments`, {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+};
+
+const deleteFeedbackComment = async (id: string, commentId: string, payload: { userId: string }) => {
+  return apiRequest(`/api/feedback/${id}/comments/${commentId}`, {
+    method: 'DELETE',
+    body: JSON.stringify(payload)
+  });
+};
+
 const uploadNewsImages = async (files: File[]) => {
   const base = getApiBaseUrl();
   const formData = new FormData();
@@ -1248,6 +1461,7 @@ const leaveVoiceChannel = (userId: string) => {
 
   // Clear local caches for this user in current channel (optional cleanup)
   removeParticipant(currentVoiceChannelId, userId);
+  voiceCounts.set(currentVoiceChannelId, getVoiceUsersForChannel(currentVoiceChannelId).length);
 
   currentVoiceChannelId = null;
   refreshCachedServersWithVoiceParticipants();
@@ -1256,6 +1470,12 @@ const leaveVoiceChannel = (userId: string) => {
 
 const getVoiceParticipants = (channelId: string) => {
   return getVoiceUsersForChannel(channelId);
+};
+
+const getVoiceCount = (channelId: string) => {
+  const count = voiceCounts.get(channelId);
+  if (Number.isFinite(count)) return count as number;
+  return getVoiceUsersForChannel(channelId).length;
 };
 
 const getVoiceParticipantState = (channelId: string, userId: string) => {
@@ -1297,7 +1517,96 @@ const updateVoiceState = (channelId: string, userId: string, state: Partial<Voic
   sock?.emit('voice:state', { channelId, userId, state });
 };
 
+const setVoiceSpeaking = (userId: string, speaking: boolean) => {
+  const prev = voiceSpeakingStates.get(userId);
+  if (prev === speaking) return;
+  voiceSpeakingStates.set(userId, speaking);
+  emitter.emit('voiceSpeakingUpdated', { userId, speaking });
+};
+
+const getVoiceSpeaking = (userId: string) => {
+  return voiceSpeakingStates.get(userId) || false;
+};
+
 const getSocket = () => ensureSocket();
+
+const emitStatsIdentify = (userId?: string | null) => {
+  if (!userId) return;
+  const sock = ensureSocket();
+  if (!sock || !sock.connected) return;
+  sock.emit('stats:identify', { userId });
+};
+
+const getDevStatsNow = async () => {
+  return apiRequest('/api/dev/stats/now', { headers: getDevStatsHeaders() });
+};
+
+const getDevStatsDaily = async (from?: string, to?: string) => {
+  const params = new URLSearchParams();
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  const query = params.toString();
+  return apiRequest(`/api/dev/stats/daily${query ? `?${query}` : ''}`, { headers: getDevStatsHeaders() });
+};
+
+const getDevStatsSummary = async () => {
+  return apiRequest('/api/dev/stats/summary', { headers: getDevStatsHeaders() });
+};
+
+const getDevStatsSessionsDaily = async (from?: string, to?: string) => {
+  const params = new URLSearchParams();
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  const query = params.toString();
+  return apiRequest(`/api/dev/stats/sessions/daily${query ? `?${query}` : ''}`, { headers: getDevStatsHeaders() });
+};
+
+const getDevStatsRegistrationsDaily = async (from?: string, to?: string) => {
+  const params = new URLSearchParams();
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  const query = params.toString();
+  return apiRequest(`/api/dev/stats/registrations/daily${query ? `?${query}` : ''}`, { headers: getDevStatsHeaders() });
+};
+
+const getDevStatsOnline = async (limit = 500) => {
+  const params = new URLSearchParams();
+  params.set('limit', String(limit));
+  const query = params.toString();
+  return apiRequest(`/api/dev/stats/online?${query}`, { headers: getDevStatsHeaders() });
+};
+
+const getDevStatsEvents = async (payload: { types?: string[]; from?: string; to?: string; limit?: number; beforeTs?: number } = {}) => {
+  const params = new URLSearchParams();
+  if (payload.types && payload.types.length > 0) params.set('types', payload.types.join(','));
+  if (payload.from) params.set('from', payload.from);
+  if (payload.to) params.set('to', payload.to);
+  if (payload.limit) params.set('limit', String(payload.limit));
+  if (payload.beforeTs) params.set('beforeTs', String(payload.beforeTs));
+  const query = params.toString();
+  return apiRequest(`/api/dev/stats/events${query ? `?${query}` : ''}`, { headers: getDevStatsHeaders() });
+};
+
+const getDevStatsEventsLive = async (payload: { types?: string[]; afterTs?: number; limit?: number } = {}) => {
+  const params = new URLSearchParams();
+  if (payload.types && payload.types.length > 0) params.set('types', payload.types.join(','));
+  if (payload.afterTs) params.set('afterTs', String(payload.afterTs));
+  if (payload.limit) params.set('limit', String(payload.limit));
+  const query = params.toString();
+  return apiRequest(`/api/dev/stats/events/live${query ? `?${query}` : ''}`, { headers: getDevStatsHeaders() });
+};
+
+const getDevStatsMetricsNow = async () => {
+  return apiRequest('/api/dev/stats/metrics/now', { headers: getDevStatsHeaders() });
+};
+
+const getDevStatsMetricsHistory = async (from?: string, to?: string) => {
+  const params = new URLSearchParams();
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  const query = params.toString();
+  return apiRequest(`/api/dev/stats/metrics/history${query ? `?${query}` : ''}`, { headers: getDevStatsHeaders() });
+};
 
 const passthrough = new Proxy(mockBackend as any, {
   get(target, prop) {
@@ -1352,6 +1661,12 @@ const passthrough = new Proxy(mockBackend as any, {
     if (prop === 'createNewsPost') return createNewsPost;
     if (prop === 'updateNewsPost') return updateNewsPost;
     if (prop === 'deleteNewsPost') return deleteNewsPost;
+    if (prop === 'listFeedback') return listFeedback;
+    if (prop === 'createFeedback') return createFeedback;
+    if (prop === 'updateFeedbackStatus') return updateFeedbackStatus;
+    if (prop === 'deleteFeedback') return deleteFeedback;
+    if (prop === 'addFeedbackComment') return addFeedbackComment;
+    if (prop === 'deleteFeedbackComment') return deleteFeedbackComment;
     if (prop === 'uploadNewsImages') return uploadNewsImages;
     if (prop === 'uploadFile') return uploadFile;
     if (prop === 'buyItem') return buyItem;
@@ -1359,12 +1674,25 @@ const passthrough = new Proxy(mockBackend as any, {
     if (prop === 'joinVoiceChannel') return joinVoiceChannel;
     if (prop === 'leaveVoiceChannel') return leaveVoiceChannel;
     if (prop === 'getVoiceParticipants') return getVoiceParticipants;
+    if (prop === 'getVoiceCount') return getVoiceCount;
     if (prop === 'getVoiceParticipantState') return getVoiceParticipantState;
     if (prop === 'getVoiceSessionStart') return getVoiceSessionStart;
+    if (prop === 'setVoiceSpeaking') return setVoiceSpeaking;
+    if (prop === 'getVoiceSpeaking') return getVoiceSpeaking;
     if (prop === 'getVoiceMusicState') return getVoiceMusicState;
     if (prop === 'updateVoiceMusic') return updateVoiceMusic;
     if (prop === 'updateVoiceState') return updateVoiceState;
     if (prop === 'getSocket') return getSocket;
+    if (prop === 'getDevStatsNow') return getDevStatsNow;
+    if (prop === 'getDevStatsDaily') return getDevStatsDaily;
+    if (prop === 'getDevStatsSummary') return getDevStatsSummary;
+    if (prop === 'getDevStatsSessionsDaily') return getDevStatsSessionsDaily;
+    if (prop === 'getDevStatsRegistrationsDaily') return getDevStatsRegistrationsDaily;
+    if (prop === 'getDevStatsEvents') return getDevStatsEvents;
+    if (prop === 'getDevStatsEventsLive') return getDevStatsEventsLive;
+    if (prop === 'getDevStatsOnline') return getDevStatsOnline;
+    if (prop === 'getDevStatsMetricsNow') return getDevStatsMetricsNow;
+    if (prop === 'getDevStatsMetricsHistory') return getDevStatsMetricsHistory;
 
     const value = (target as any)[prop];
     if (typeof value === 'function') return value.bind(target);

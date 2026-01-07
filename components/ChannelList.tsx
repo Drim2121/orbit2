@@ -46,29 +46,46 @@ const VoiceChannelTimer: React.FC<{ channelId: string }> = ({ channelId }) => {
   );
 };
 
-const VoiceChannelParticipants: React.FC<{ channelId: string }> = ({ channelId }) => {
+const VoiceChannelParticipants: React.FC<{ channelId: string; lang: 'en' | 'ru' }> = ({ channelId, lang }) => {
   const [participants, setParticipants] = useState<User[]>(backend.getVoiceParticipants(channelId));
+  const [voiceCount, setVoiceCount] = useState<number>(() => {
+    const count = (backend as any).getVoiceCount?.(channelId);
+    return Number.isFinite(count) ? count : backend.getVoiceParticipants(channelId).length;
+  });
 
   useEffect(() => {
-    const updateParticipants = () => {
+    const updateParticipants = (payload?: any) => {
+      if (payload?.channelId && payload.channelId !== channelId) return;
       setParticipants(backend.getVoiceParticipants(channelId));
+      const count = (backend as any).getVoiceCount?.(channelId);
+      setVoiceCount(Number.isFinite(count) ? count : backend.getVoiceParticipants(channelId).length);
     };
 
-    // Listen for global server updates (which includes voice state changes)
-    const unsub = backend.subscribe('serversUpdated', updateParticipants);
-    return () => unsub();
+    const unsubVoice = backend.subscribe('voiceUpdated', updateParticipants);
+    const unsubServers = backend.subscribe('serversUpdated', updateParticipants);
+    updateParticipants();
+    return () => {
+      unsubVoice();
+      unsubServers();
+    };
   }, [channelId]);
 
-  if (participants.length === 0) return null;
+  if (participants.length === 0 && voiceCount === 0) return null;
 
   return (
     <div className="ml-8 mt-1 space-y-0.5 animate-in fade-in duration-200">
-      {participants.map(p => (
-        <div key={p.id} className="flex items-center space-x-2 py-1 group/member">
-          <img src={p.avatarUrl} className="w-5 h-5 rounded-full object-cover border border-white/10 shrink-0" alt={p.username} />
-          <span className="text-xs font-bold text-gray-500 group-hover/member:text-gray-300 truncate">{p.settings?.nickname || p.username}</span>
+      {participants.length === 0 && voiceCount > 0 ? (
+        <div className="text-[10px] text-gray-500 font-bold uppercase tracking-widest px-2">
+          {voiceCount} {lang === 'ru' ? 'участн.' : 'users'}
         </div>
-      ))}
+      ) : (
+        participants.map(p => (
+          <div key={p.id} className="flex items-center space-x-2 py-1 group/member">
+            <img src={p.avatarUrl} className="w-5 h-5 rounded-full object-cover border border-white/10 shrink-0" alt={p.username} />
+            <span className="text-xs font-bold text-gray-500 group-hover/member:text-gray-300 truncate">{p.settings?.nickname || p.username}</span>
+          </div>
+        ))
+      )}
     </div>
   );
 };
@@ -176,7 +193,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({
             </button>
           </div>
           <div className="space-y-[2px]">
-            {voiceChannels.map(channel => (
+            {voiceChannels.map(channel => {
+              const count = (backend as any).getVoiceCount?.(channel.id) ?? backend.getVoiceParticipants(channel.id).length;
+              return (
               <div key={channel.id}>
                 <div
                   onClick={() => onSelectChannel(channel)}
@@ -184,6 +203,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({
                 >
                   <span className="text-orbit-500 mr-1.5 shrink-0"><Icons.Volume2 /></span>
                   <span className="font-medium truncate flex-1">{channel.name}</span>
+                  {count > 0 && (
+                    <span className="ml-2 text-[10px] font-black text-green-400 bg-green-500/10 px-1.5 py-0.5 rounded border border-green-500/20">
+                      {count}
+                    </span>
+                  )}
                   <VoiceChannelTimer channelId={channel.id} />
                   <button 
                     onClick={(e) => { e.stopPropagation(); onEditChannel(channel); }}
@@ -192,9 +216,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({
                     <Icons.Settings />
                   </button>
                 </div>
-                <VoiceChannelParticipants channelId={channel.id} />
+                <VoiceChannelParticipants channelId={channel.id} lang={lang} />
               </div>
-            ))}
+            )})}
           </div>
         </div>
       </div>

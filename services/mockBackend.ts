@@ -17,7 +17,7 @@ const generateInviteCode = () => Math.random().toString(36).substring(2, 8).toUp
 const SETTINGS_KEYS = [
   'nickname', 'microphoneId', 'audioOutputId', 'pushToTalkKey', 
   'toggleMuteKey', 'theme', 'language', 'autoSensitivity', 
-  'sensitivityThreshold', 'soundEnabled', 'noiseSuppression'
+  'sensitivityThreshold', 'soundEnabled', 'noiseSuppression', 'voiceVolumes'
 ];
 
 export interface ShopOffer {
@@ -133,10 +133,12 @@ class MockBackendService {
   private dmChannels: Channel[] = [];
   private messages: Record<string, Message[]> = {};
   private newsPosts: NewsPost[] = [];
+  private feedbackItems: any[] = [];
   private listeners: Record<string, Function[]> = {};
   private voiceStates: Record<string, string[]> = {};
   private voiceSessionStarts: Record<string, number> = {}; 
   private voiceMusicStates: Record<string, MusicState> = {}; 
+  private voiceSpeakingStates: Record<string, boolean> = {};
 
   private currentShopOffers: ShopOffer[] = [];
   private shopOfferHistory: OfferHistoryEntry[] = [];
@@ -145,8 +147,15 @@ class MockBackendService {
   private initialItemOverrides: Record<string, Partial<ShopItem>> = {};
   private shopCategories: ShopCategory[] = [];
 
+  private started = false;
+
   constructor() {
     this.load();
+  }
+
+  start() {
+    if (this.started) return;
+    this.started = true;
     this.maintainOffers();
     this.setupPresence();
     this.setupCrossTabSync();
@@ -713,7 +722,7 @@ class MockBackendService {
         settings: { 
             nickname: username, theme: 'dark', language: 'ru', soundEnabled: true,
             microphoneId: 'default', audioOutputId: 'default', pushToTalkKey: 'v', toggleMuteKey: 'm',
-            autoSensitivity: true, sensitivityThreshold: 40, noiseSuppression: true
+            autoSensitivity: true, sensitivityThreshold: 40, noiseSuppression: true, voiceVolumes: {}
         }
     } as any;
     
@@ -839,7 +848,38 @@ class MockBackendService {
       this.emit(`messagesChanged:${channelId}`, this.messages[channelId]);
   }
 
-  async getMessages(cid: string) { return this.messages[cid] || []; }
+  async getMessages(cid: string, opts?: { limit?: number; before?: string | number | null }) {
+    const list = (this.messages[cid] || []).slice();
+    if (!opts?.limit && !opts?.before) {
+      return { messages: list, nextCursor: null };
+    }
+    const limit = Math.max(1, Math.min(200, opts?.limit || 50));
+    let beforeCreatedAt: number | null = null;
+    let beforeId: string | null = null;
+    if (typeof opts?.before === 'string' && opts.before.includes(':')) {
+      const [createdAtRaw, id] = opts.before.split(':');
+      const createdAt = Number(createdAtRaw);
+      if (Number.isFinite(createdAt) && id) {
+        beforeCreatedAt = createdAt;
+        beforeId = id;
+      }
+    } else if (opts?.before && Number.isFinite(Number(opts.before))) {
+      beforeCreatedAt = Number(opts.before);
+    }
+    const filtered = beforeCreatedAt
+      ? list.filter((m) => {
+          const createdAt = new Date(m.createdAt).getTime();
+          if (createdAt < beforeCreatedAt) return true;
+          if (createdAt === beforeCreatedAt && beforeId) return m.id < beforeId;
+          return false;
+        })
+      : list;
+    const slice = filtered.slice(-limit);
+    const nextCursor = slice.length
+      ? `${Math.min(...slice.map((m) => new Date(m.createdAt).getTime()))}:${slice[0]?.id || ''}`
+      : null;
+    return { messages: slice, nextCursor };
+  }
   async getMessagesAround(cid: string, messageId: string, limit = 30) {
       const list = this.messages[cid] || [];
       const index = list.findIndex(x => x.id === messageId);
@@ -938,6 +978,78 @@ class MockBackendService {
       this.newsPosts = this.newsPosts.filter(p => p.id !== id);
       this.save();
       this.emit('newsUpdated', { reason: 'deleted' });
+  }
+
+  async listFeedback(params: { type?: string | null; status?: string | null; q?: string | null; limit?: number; offset?: number; sort?: 'new' | 'old' }) {
+      const { type, status, q, limit = 10, offset = 0, sort = 'new' } = params || {};
+      let items = [...this.feedbackItems];
+      if (type) items = items.filter((i) => i.type === type);
+      if (status) items = items.filter((i) => i.status === status);
+      if (q) {
+          const needle = q.toLowerCase();
+          items = items.filter((i) => (i.title || '').toLowerCase().includes(needle) || (i.body || '').toLowerCase().includes(needle));
+      }
+      items.sort((a, b) => sort === 'old' ? (a.createdAt - b.createdAt) : (b.createdAt - a.createdAt));
+      const sliced = items.slice(offset, offset + limit);
+      return { items: sliced, total: items.length };
+  }
+
+  async createFeedback(payload: { userId: string; type: string; title: string; body: string }) {
+      const author = this.users.find((u) => u.id === payload.userId);
+      if (!author) throw new Error("UNAUTHORIZED");
+      const item = {
+          id: generateId(),
+          type: payload.type,
+          status: 'new',
+          title: payload.title,
+          body: payload.body,
+          authorId: author.id,
+          authorName: author.username,
+          authorAvatarUrl: author.avatarUrl || null,
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+      };
+      this.feedbackItems.unshift(item);
+      this.emit('feedbackUpdated', { type: 'created', id: item.id });
+      return item;
+  }
+
+  async updateFeedbackStatus(id: string, payload: { userId: string; status: string }) {
+      if (!this.isDevUser(payload.userId)) throw new Error("DEV_ONLY");
+      const item = this.feedbackItems.find((i) => i.id === id);
+      if (!item) throw new Error("NOT_FOUND");
+      item.status = payload.status;
+      item.updatedAt = Date.now();
+      this.emit('feedbackUpdated', { type: 'status', id });
+      return { ok: true };
+  }
+
+  async deleteFeedback(id: string, payload: { userId: string }) {
+      if (!this.isDevUser(payload.userId)) throw new Error("DEV_ONLY");
+      this.feedbackItems = this.feedbackItems.filter((i) => i.id !== id);
+      this.emit('feedbackUpdated', { type: 'deleted', id });
+      return { ok: true };
+  }
+
+  async addFeedbackComment(id: string, payload: { userId: string; body: string }) {
+      const author = this.users.find((u) => u.id === payload.userId);
+      if (!author) throw new Error("UNAUTHORIZED");
+      this.emit('feedbackUpdated', { type: 'comment', id });
+      return {
+        id: generateId(),
+        feedbackId: id,
+        authorId: author.id,
+        authorName: author.username,
+        authorAvatarUrl: author.avatarUrl || null,
+        body: payload.body,
+        createdAt: Date.now()
+      };
+  }
+
+  async deleteFeedbackComment(id: string, commentId: string, payload: { userId: string }) {
+      if (!this.isDevUser(payload.userId)) throw new Error("DEV_ONLY");
+      this.emit('feedbackUpdated', { type: 'comment:deleted', id, commentId });
+      return { ok: true };
   }
   async uploadNewsImages(files: File[]) {
       const toDataUrl = (file: File) => new Promise<string>((resolve, reject) => {
@@ -1157,12 +1269,63 @@ class MockBackendService {
     return this.populateUser(su);
   }
 
+  async getDevStatsNow() {
+    return { onlineNow: 0, onlineByServer: {}, onlineByChannel: {}, voiceNow: {}, totalVoiceNow: 0 };
+  }
+
+  async getDevStatsDaily() {
+    return { daily: [], channels: [] };
+  }
+
+  async getDevStatsSummary() {
+    return { today: null, last7: null, last30: null };
+  }
+
+  async getDevStatsSessionsDaily() {
+    return { daily: [] };
+  }
+
+  async getDevStatsRegistrationsDaily() {
+    return { daily: [] };
+  }
+
+  async getDevStatsOnline() {
+    return { now: Date.now(), count: 0, users: [] };
+  }
+
+  async getDevStatsEvents() {
+    return { events: [] };
+  }
+
+  async getDevStatsEventsLive() {
+    return { events: [] };
+  }
+
+  async getDevStatsMetricsNow() {
+    return { metrics: null };
+  }
+
+  async getDevStatsMetricsHistory() {
+    return { history: [] };
+  }
+
   subscribe(e: string, cb: Function) {
     if (!this.listeners[e]) this.listeners[e] = [];
     this.listeners[e].push(cb);
     return () => { this.listeners[e] = this.listeners[e].filter(x => x !== cb); };
   }
   private emit(e: string, d: any) { if (this.listeners[e]) this.listeners[e].forEach(x => x(d)); }
+
+  setVoiceSpeaking(userId: string, speaking: boolean) {
+    if (this.voiceSpeakingStates[userId] === speaking) return;
+    this.voiceSpeakingStates[userId] = speaking;
+    this.emit('voiceSpeakingUpdated', { userId, speaking });
+  }
+
+  getVoiceSpeaking(userId: string) {
+    return this.voiceSpeakingStates[userId] || false;
+  }
 }
 
 export const backend = new MockBackendService();
+export const startMockBackend = () => backend.start();

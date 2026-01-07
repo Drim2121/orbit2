@@ -24,6 +24,7 @@ export interface UserSettings {
   sensitivityThreshold: number;
   soundEnabled: boolean;
   noiseSuppression: boolean;
+  voiceVolumes?: Record<string, number>;
 }
 
 export interface Friend {

@@ -3,12 +3,25 @@ import express from 'express';
 import http from 'http';
 import cors from 'cors';
 import fs from 'fs';
+import fsp from 'fs/promises';
 import path from 'path';
 import multer from 'multer';
 import { Server } from 'socket.io';
+import { AccessToken } from 'livekit-server-sdk';
+import { createMessageStore } from './messageStore.js';
+import { createFeedbackStore } from './feedbackStore.js';
+import { checkAndRecordMessage } from './spamGuard.js';
 
 const port = Number(process.env.PORT || 3001);
 const clientOriginEnv = process.env.CLIENT_ORIGIN;
+const livekitInternalUrl = process.env.LIVEKIT_INTERNAL_URL;
+const livekitPublicUrl = process.env.LIVEKIT_PUBLIC_URL;
+const livekitApiKey = process.env.LIVEKIT_API_KEY;
+const livekitApiSecret = process.env.LIVEKIT_API_SECRET;
+const devAdminToken = process.env.DEV_ADMIN_TOKEN || '';
+const devStatsEnabled =
+  process.env.DEV_STATS_ENABLED === 'true' ||
+  (process.env.NODE_ENV !== 'production' && devAdminToken);
 
 if (!clientOriginEnv) {
   console.error('CLIENT_ORIGIN is required');
@@ -24,6 +37,158 @@ const app = express();
 app.use(express.json({ limit: '10mb' }));
 app.use(cors({ origin: allowedOrigins, credentials: true }));
 app.get('/health', (_req, res) => res.send('ok'));
+app.get('/healthz', async (_req, res) => {
+  const messageCount = await messageStore.countMessages();
+  let dbFileSize = 0;
+  try {
+    const stat = await fsp.stat(MESSAGE_DB_FILE);
+    dbFileSize = stat.size;
+  } catch {}
+  return res.json({
+    ok: true,
+    uptime: process.uptime(),
+    version: stateVersion,
+    users: users.length,
+    servers: servers.length,
+    messagesCount: messageCount,
+    dbFileSize,
+    memory: {
+      rss: process.memoryUsage().rss,
+      heapUsed: process.memoryUsage().heapUsed
+    }
+  });
+});
+
+app.get('/api/dev/stats/now', requireDevStats, (_req, res) => {
+  return res.json(statsStore.getNow());
+});
+
+app.get('/api/dev/stats/daily', requireDevStats, async (req, res) => {
+  const { from, to } = req.query || {};
+  const data = await statsStore.getDaily(
+    typeof from === 'string' ? from : undefined,
+    typeof to === 'string' ? to : undefined
+  );
+  return res.json(data);
+});
+
+app.get('/api/dev/stats/summary', requireDevStats, async (_req, res) => {
+  const data = await statsStore.getSummary();
+  return res.json(data);
+});
+
+app.get('/api/dev/stats/sessions/daily', requireDevStats, async (req, res) => {
+  const { from, to } = req.query || {};
+  const data = await statsStore.getSessionsDaily(
+    typeof from === 'string' ? from : undefined,
+    typeof to === 'string' ? to : undefined
+  );
+  return res.json({ daily: data });
+});
+
+app.get('/api/dev/stats/registrations/daily', requireDevStats, async (req, res) => {
+  const { from, to } = req.query || {};
+  const data = await statsStore.getRegistrationsDaily(
+    typeof from === 'string' ? from : undefined,
+    typeof to === 'string' ? to : undefined
+  );
+  return res.json({ daily: data });
+});
+
+app.get('/api/dev/stats/online', requireDevStats, (req, res) => {
+  const limitRaw = req.query?.limit;
+  const limit = typeof limitRaw === 'string' ? Number(limitRaw) : 500;
+  const data = statsStore.getOnlineNow(limit);
+  const users = data?.onlineUsers || [];
+  return res.json({
+    now: Date.now(),
+    count: users.length,
+    connectionsTotal: data?.connectionsTotal || 0,
+    users
+  });
+});
+
+app.get('/api/dev/stats/events', requireDevStats, async (req, res) => {
+  const { types, from, to, limit, beforeTs } = req.query || {};
+  const typeList = typeof types === 'string'
+    ? types.split(',').map((t) => t.trim()).filter(Boolean)
+    : undefined;
+  const data = await statsStore.getEvents({
+    types: typeList,
+    from: typeof from === 'string' ? from : undefined,
+    to: typeof to === 'string' ? to : undefined,
+    limit: typeof limit === 'string' ? limit : undefined,
+    beforeTs: typeof beforeTs === 'string' ? beforeTs : undefined
+  });
+  return res.json({ events: data });
+});
+
+app.get('/api/dev/stats/events/live', requireDevStats, async (req, res) => {
+  const { types, afterTs, limit } = req.query || {};
+  const typeList = typeof types === 'string'
+    ? types.split(',').map((t) => t.trim()).filter(Boolean)
+    : undefined;
+  const data = await statsStore.getEventsLive({
+    types: typeList,
+    afterTs: typeof afterTs === 'string' ? afterTs : undefined,
+    limit: typeof limit === 'string' ? limit : undefined
+  });
+  return res.json({ events: data });
+});
+
+app.get('/api/dev/stats/metrics/now', requireDevStats, (_req, res) => {
+  return res.json({ metrics: statsStore.getMetricsNow() });
+});
+
+app.get('/api/dev/stats/metrics/history', requireDevStats, async (req, res) => {
+  const { from, to } = req.query || {};
+  const data = await statsStore.getMetricsHistory(
+    typeof from === 'string' ? from : undefined,
+    typeof to === 'string' ? to : undefined
+  );
+  return res.json({ history: data });
+});
+
+app.post('/api/voice/token', async (req, res) => {
+  try {
+    const { userId, roomId } = req.body || {};
+    if (!roomId) {
+      return res.status(400).json({ error: 'INVALID_PAYLOAD' });
+    }
+    if (!livekitPublicUrl || !livekitApiKey || !livekitApiSecret) {
+      return res.status(500).json({ error: 'LIVEKIT_NOT_CONFIGURED' });
+    }
+    const identity = String(userId || req.user?.id || `guest-${generateId()}`);
+    const user = userId ? findUserById(String(userId)) : null;
+    const name = user?.settings?.nickname || user?.username || identity;
+    const accessToken = new AccessToken(livekitApiKey, livekitApiSecret, {
+      identity,
+      name
+    });
+    accessToken.addGrant({
+      roomJoin: true,
+      room: String(roomId),
+      canPublish: true,
+      canSubscribe: true
+    });
+    const jwt = await accessToken.toJwt();
+    if (typeof jwt !== 'string' || !jwt.includes('.')) {
+      console.error('[voice-token] bad jwt', jwt);
+      return res.status(500).json({ error: 'LIVEKIT_TOKEN_ERROR' });
+    }
+    if (process.env.NODE_ENV !== 'production') {
+      console.info('[voice-token]', `room=${roomId}`, `identity=${identity}`, `jwtLen=${jwt.length}`);
+    }
+    return res.json({ url: livekitPublicUrl, token: jwt });
+  } catch (err) {
+    const message = err?.message || String(err);
+    console.error('[voice-token] error', message, err?.stack || '');
+    if (process.env.NODE_ENV !== 'production') {
+      return res.status(500).json({ error: 'LIVEKIT_TOKEN_ERROR', message });
+    }
+    return res.status(500).json({ error: 'LIVEKIT_TOKEN_ERROR' });
+  }
+});
 
 const UPLOAD_DIR = path.resolve('uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -180,30 +345,87 @@ const musicStates = new Map();
 const userSockets = new Map();
 const voiceSocketsByChannel = new Map();
 
-const dataFile = process.env.USERS_FILE ? path.resolve(process.env.USERS_FILE) : null;
-const serversFile = process.env.SERVERS_FILE ? path.resolve(process.env.SERVERS_FILE) : null;
-const messagesFile = process.env.MESSAGES_FILE ? path.resolve(process.env.MESSAGES_FILE) : null;
-const shopStateFile = process.env.SHOP_STATE_FILE
-  ? path.resolve(process.env.SHOP_STATE_FILE)
-  : path.resolve('data/shop.json');
-const newsFile = process.env.NEWS_FILE
-  ? path.resolve(process.env.NEWS_FILE)
-  : path.resolve('data/news.json');
+const STATE_VERSION = 1;
+const STATE_FILE = path.resolve(process.env.STATE_FILE || '/data/state.json');
+const MESSAGE_DB_FILE = path.resolve(process.env.DB_FILE || process.env.MESSAGE_DB_FILE || '/data/orbit2.sqlite');
+const STATS_DB_FILE = path.resolve(process.env.STATS_DB_FILE || '/app/data/stats.sqlite');
+const FEEDBACK_DB_FILE = path.resolve(process.env.FEEDBACK_DB_FILE || '/data/feedback.sqlite');
+const STATE_DIR = path.dirname(STATE_FILE);
+const SAVE_INTERVAL_MS = Number(process.env.STATE_SAVE_INTERVAL_MS || 300);
+const MAX_MESSAGE_LENGTH = Number(process.env.MAX_MESSAGE_LENGTH || 4000);
 let persistTimer = null;
-let persistServersTimer = null;
-let persistMessagesTimer = null;
-let persistShopStateTimer = null;
-let persistNewsTimer = null;
+let persistInFlight = false;
+let persistQueued = false;
 let users = [];
 let servers = [];
-let messagesByChannel = {};
 let shopStateVersion = 0;
 let shopState = { collections: [], items: [] };
 let newsVersion = 0;
 let newsPosts = [];
+let stateVersion = STATE_VERSION;
+
+await fsp.mkdir(path.dirname(MESSAGE_DB_FILE), { recursive: true });
+const messageStore = await createMessageStore(MESSAGE_DB_FILE);
+const feedbackStore = await createFeedbackStore(FEEDBACK_DB_FILE);
+const createNoopStatsStore = () => ({
+  enabled: false,
+  trackOnline: () => {},
+  trackOffline: () => {},
+  trackSocketConnect: () => {},
+  trackSocketIdentify: () => {},
+  trackSocketDisconnect: () => {},
+  trackJoinServer: () => {},
+  trackJoinChannel: () => {},
+  trackMessage: () => {},
+  trackVoiceJoin: () => {},
+  trackVoiceLeave: () => {},
+  onSessionStart: () => {},
+  onSessionEnd: () => {},
+  onRegister: () => {},
+  logEvent: () => {},
+  getNow: () => ({ onlineNow: 0, onlineByServer: {}, onlineByChannel: {}, voiceNow: {}, totalVoiceNow: 0 }),
+  getOnlineList: () => ([]),
+  getOnlineNow: () => ({ connectionsTotal: 0, onlineUsersCount: 0, onlineUsers: [] }),
+  getDaily: async () => ({ daily: [], channels: [] }),
+  getSessionsDaily: async () => ([]),
+  getRegistrationsDaily: async () => ([]),
+  getSummary: async () => ({ today: null, last7: null, last30: null }),
+  getEvents: async () => ([]),
+  getEventsLive: async () => ([]),
+  getMetricsNow: () => null,
+  getMetricsHistory: async () => ([])
+});
+let statsStore = createNoopStatsStore();
+if (devStatsEnabled) {
+  try {
+    const mod = await import('./statsStore.js');
+    if (mod?.createStatsStore) {
+      statsStore = await mod.createStatsStore({ enabled: true, dbPath: STATS_DB_FILE });
+    }
+  } catch (err) {
+    console.error('[stats] disabled due to init error:', err?.message || err);
+    statsStore = createNoopStatsStore();
+  }
+}
 
 const logInfo = (...args) => console.info('[server]', ...args);
 const logWarn = (...args) => console.warn('[server]', ...args);
+const rateBuckets = new Map();
+
+const isRateLimited = (key, limit, windowMs) => {
+  if (!key) return false;
+  const now = Date.now();
+  const entry = rateBuckets.get(key);
+  if (!entry || now - entry.windowStart > windowMs) {
+    rateBuckets.set(key, { windowStart: now, count: 1 });
+    return false;
+  }
+  entry.count += 1;
+  if (entry.count > limit) {
+    return true;
+  }
+  return false;
+};
 
 const generateId = () => {
   if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
@@ -225,7 +447,8 @@ const defaultSettings = (username) => ({
   autoSensitivity: true,
   sensitivityThreshold: 40,
   soundEnabled: true,
-  noiseSuppression: true
+  noiseSuppression: true,
+  voiceVolumes: {}
 });
 
 const defaultStats = () => ({ totalTimeSeconds: 0, messagesSent: 0, voiceTimeSeconds: 0 });
@@ -241,8 +464,12 @@ const SETTINGS_KEYS = new Set([
   'autoSensitivity',
   'sensitivityThreshold',
   'soundEnabled',
-  'noiseSuppression'
+  'noiseSuppression',
+  'voiceVolumes'
 ]);
+
+const FEEDBACK_TYPES = new Set(['bug', 'feature']);
+const FEEDBACK_STATUSES = new Set(['new', 'accepted', 'in_progress', 'rejected']);
 
 const ACHIEVEMENTS = [
   { id: 'msg10', targetValue: 10, statKey: 'messagesSent', rewardCoins: 100, rewardXp: 50 },
@@ -312,50 +539,11 @@ const DEFAULT_SHOP_ITEMS = [
   { id: 'b16', name: 'Floating Islands', price: 20000, type: 'BANNER', value: 'https://images.unsplash.com/photo-1501854140801-50d01698950b?q=80&w=1000&auto=format&fit=crop', rarity: 'LEGENDARY' }
 ];
 
-const atomicWrite = (filePath, payload) => {
+const atomicWrite = async (filePath, payload) => {
   const tempPath = `${filePath}.tmp`;
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(tempPath, payload);
-  fs.renameSync(tempPath, filePath);
-};
-
-const loadUsers = () => {
-  if (!dataFile) return;
-  try {
-    if (!fs.existsSync(dataFile)) return;
-    const raw = fs.readFileSync(dataFile, 'utf8');
-    const data = JSON.parse(raw);
-    users = Array.isArray(data) ? data : Array.isArray(data?.users) ? data.users : [];
-    logInfo(`loaded users: ${users.length}`);
-  } catch (err) {
-    logWarn('failed to load users file:', err?.message || err);
-  }
-};
-
-const loadServers = () => {
-  if (!serversFile) return;
-  try {
-    if (!fs.existsSync(serversFile)) return;
-    const raw = fs.readFileSync(serversFile, 'utf8');
-    const data = JSON.parse(raw);
-    servers = Array.isArray(data) ? data : Array.isArray(data?.servers) ? data.servers : [];
-    logInfo(`loaded servers: ${servers.length}`);
-  } catch (err) {
-    logWarn('failed to load servers file:', err?.message || err);
-  }
-};
-
-const loadMessages = () => {
-  if (!messagesFile) return;
-  try {
-    if (!fs.existsSync(messagesFile)) return;
-    const raw = fs.readFileSync(messagesFile, 'utf8');
-    const data = JSON.parse(raw);
-    messagesByChannel = data?.messagesByChannel || data || {};
-    logInfo(`loaded messages: ${Object.keys(messagesByChannel).length} channels`);
-  } catch (err) {
-    logWarn('failed to load messages file:', err?.message || err);
-  }
+  await fsp.mkdir(path.dirname(filePath), { recursive: true });
+  await fsp.writeFile(tempPath, payload);
+  await fsp.rename(tempPath, filePath);
 };
 
 const getDefaultShopState = () => {
@@ -384,101 +572,106 @@ const getDefaultShopState = () => {
   };
 };
 
-const loadShopState = () => {
+const createEmptyState = () => ({
+  version: STATE_VERSION,
+  users: [],
+  servers: [],
+  shopState: getDefaultShopState(),
+  shopStateVersion: 0,
+  newsPosts: [],
+  newsVersion: 0
+});
+
+const upgradeState = (raw) => {
+  if (!raw || typeof raw !== 'object') return createEmptyState();
+  const base = createEmptyState();
+  const next = { ...base, ...raw };
+  const rawVersion = Number.isFinite(Number(next.version)) ? Number(next.version) : 0;
+  next.version = Math.max(rawVersion, STATE_VERSION);
+  if (!Array.isArray(next.users)) next.users = [];
+  if (!Array.isArray(next.servers)) next.servers = [];
+  if (!next.shopState || typeof next.shopState !== 'object') next.shopState = getDefaultShopState();
+  if (!Array.isArray(next.shopState.collections)) next.shopState.collections = [];
+  if (!Array.isArray(next.shopState.items)) next.shopState.items = [];
+  if (!Array.isArray(next.newsPosts)) next.newsPosts = [];
+  next.shopStateVersion = Number.isFinite(Number(next.shopStateVersion)) ? Number(next.shopStateVersion) : 0;
+  next.newsVersion = Number.isFinite(Number(next.newsVersion)) ? Number(next.newsVersion) : 0;
+  return next;
+};
+
+const applyLoadedState = (state) => {
+  users = state.users;
+  servers = state.servers;
+  shopState = state.shopState;
+  shopStateVersion = state.shopStateVersion;
+  newsPosts = state.newsPosts;
+  newsVersion = state.newsVersion;
+  stateVersion = state.version;
+
+};
+
+const loadState = async () => {
   try {
-    if (!fs.existsSync(shopStateFile)) {
-      shopState = getDefaultShopState();
-      persistShopState();
+    await fsp.mkdir(STATE_DIR, { recursive: true });
+    const raw = await fsp.readFile(STATE_FILE, 'utf8');
+    const data = upgradeState(JSON.parse(raw));
+    applyLoadedState(data);
+    logInfo(`loaded state: users=${users.length} servers=${servers.length}`);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      const fresh = createEmptyState();
+      applyLoadedState(fresh);
+      await atomicWrite(STATE_FILE, JSON.stringify(fresh, null, 2));
+      logInfo('initialized empty state');
       return;
     }
-    const raw = fs.readFileSync(shopStateFile, 'utf8');
-    const data = JSON.parse(raw);
-    const collections = Array.isArray(data?.collections) ? data.collections : [];
-    const items = Array.isArray(data?.items) ? data.items : [];
-    shopState = { collections, items };
-    shopStateVersion = Number.isFinite(Number(data?.version)) ? Number(data.version) : shopStateVersion;
-    logInfo(`loaded shop state: ${collections.length} collections, ${items.length} items`);
-  } catch (err) {
-    logWarn('failed to load shop state file:', err?.message || err);
-    shopState = getDefaultShopState();
+    logWarn('failed to load state:', err?.message || err);
   }
 };
 
-const loadNews = () => {
+const buildStateSnapshot = () => ({
+  version: stateVersion,
+  users,
+  servers,
+  shopState,
+  shopStateVersion,
+  newsPosts,
+  newsVersion
+});
+
+const flushPersist = async (reason) => {
+  if (persistInFlight) {
+    persistQueued = true;
+    return;
+  }
+  persistInFlight = true;
   try {
-    if (!fs.existsSync(newsFile)) return;
-    const raw = fs.readFileSync(newsFile, 'utf8');
-    const data = JSON.parse(raw);
-    newsPosts = Array.isArray(data?.posts) ? data.posts : Array.isArray(data) ? data : [];
-    newsVersion = Number.isFinite(Number(data?.version)) ? Number(data.version) : 0;
-    logInfo(`loaded news posts: ${newsPosts.length}`);
+    await atomicWrite(STATE_FILE, JSON.stringify(buildStateSnapshot(), null, 2));
+    logInfo('saved state', reason || '');
   } catch (err) {
-    logWarn('failed to load news file:', err?.message || err);
+    logWarn('failed to persist state:', err?.message || err);
+  } finally {
+    persistInFlight = false;
+    if (persistQueued) {
+      persistQueued = false;
+      schedulePersist('queued');
+    }
   }
 };
 
-const persistNews = () => {
-  if (persistNewsTimer) return;
-  persistNewsTimer = setTimeout(() => {
-    persistNewsTimer = null;
-    try {
-      atomicWrite(newsFile, JSON.stringify({ version: newsVersion, posts: newsPosts }, null, 2));
-    } catch (err) {
-      logWarn('failed to persist news:', err?.message || err);
-    }
-  }, 200);
-};
-
-const persistUsers = () => {
-  if (!dataFile) return;
+const schedulePersist = (reason) => {
   if (persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    try {
-      atomicWrite(dataFile, JSON.stringify({ users }, null, 2));
-    } catch (err) {
-      logWarn('failed to persist users:', err?.message || err);
-    }
-  }, 300);
+    void flushPersist(reason);
+  }, SAVE_INTERVAL_MS);
 };
 
-const persistServers = () => {
-  if (!serversFile) return;
-  if (persistServersTimer) return;
-  persistServersTimer = setTimeout(() => {
-    persistServersTimer = null;
-    try {
-      atomicWrite(serversFile, JSON.stringify({ servers }, null, 2));
-    } catch (err) {
-      logWarn('failed to persist servers:', err?.message || err);
-    }
-  }, 300);
-};
-
-const persistMessages = () => {
-  if (!messagesFile) return;
-  if (persistMessagesTimer) return;
-  persistMessagesTimer = setTimeout(() => {
-    persistMessagesTimer = null;
-    try {
-      atomicWrite(messagesFile, JSON.stringify({ messagesByChannel }, null, 2));
-    } catch (err) {
-      logWarn('failed to persist messages:', err?.message || err);
-    }
-  }, 300);
-};
-
-const persistShopState = () => {
-  if (persistShopStateTimer) return;
-  persistShopStateTimer = setTimeout(() => {
-    persistShopStateTimer = null;
-    try {
-      atomicWrite(shopStateFile, JSON.stringify({ ...shopState, version: shopStateVersion }, null, 2));
-    } catch (err) {
-      logWarn('failed to persist shop state:', err?.message || err);
-    }
-  }, 300);
-};
+const persistNews = () => schedulePersist('news');
+const persistUsers = () => schedulePersist('users');
+const persistServers = () => schedulePersist('servers');
+const persistMessages = () => schedulePersist('messages');
+const persistShopState = () => schedulePersist('shop');
 
 const findUserById = (id) => users.find((u) => u.id === id) || null;
 const findUserByUsername = (username) => users.find((u) => u.username.toLowerCase() === username.toLowerCase()) || null;
@@ -490,12 +683,37 @@ const findChannelLocation = (channelId) => {
   }
   return { server: null, channel: null };
 };
-const getChannelMessages = (channelId) => messagesByChannel[channelId] || [];
+const getChannelMessages = async (channelId, limit = 50, before) => {
+  const parsedLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+  const parsedBefore = before ?? null;
+  return messageStore.getMessages({ channelId, limit: parsedLimit, before: parsedBefore });
+};
 const requireDevUser = (req, res) => {
   const userId = req.body?.userId || req.query?.userId;
   const user = userId ? findUserById(userId) : null;
   if (!user || !user.isDeveloper) {
     res.status(403).json({ error: 'DEV_ONLY' });
+    return null;
+  }
+  return user;
+};
+function requireDevStats(req, res, next) {
+  if (!statsStore?.enabled) {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+  if (!devAdminToken || req.get('x-dev-admin-token') !== devAdminToken) {
+    res.status(401).json({ error: 'UNAUTHORIZED' });
+    return;
+  }
+  next();
+}
+
+const requireUser = (req, res) => {
+  const userId = req.body?.userId || req.query?.userId;
+  const user = userId ? findUserById(String(userId)) : null;
+  if (!user) {
+    res.status(401).json({ error: 'UNAUTHORIZED' });
     return null;
   }
   return user;
@@ -511,6 +729,48 @@ const normalizeReactions = (reactions) => {
     return map;
   }
   return reactions;
+};
+const sendMessageInternal = async ({ channelId, authorId, content, attachments, replyToId }) => {
+  const author = findUserById(authorId);
+  if (author) {
+    author.stats = author.stats || defaultStats();
+    author.stats.messagesSent += 1;
+    awardXp(author, 10);
+    checkAchievements(author);
+    persistUsers();
+    emitUserUpdated(author.id);
+  }
+
+  const createdAtMs = Date.now();
+  const msg = {
+    id: generateId(),
+    channelId,
+    authorId,
+    content: content || '',
+    attachments: attachments || [],
+    replyToId,
+    reactions: {},
+    editHistory: [],
+    editedAt: null,
+    deletedAt: null,
+    deletedBy: null,
+    pinned: false,
+    pinnedAt: null,
+    createdAt: new Date(createdAtMs).toISOString()
+  };
+
+  const location = findChannelLocation(channelId);
+  await messageStore.insertMessage({
+    ...msg,
+    serverId: location.server?.id || null,
+    createdAtMs
+  });
+  statsStore?.trackMessage(authorId, channelId, location.server?.id || null);
+
+  io.to(`channel:${channelId}`).emit('message:new', { channelId, message: msg });
+  const latest = await messageStore.getMessages({ channelId, limit: 50 });
+  io.to(`channel:${channelId}`).emit('messages:changed', { channelId, messages: latest.messages });
+  return msg;
 };
 const canModifyMessage = (userId, message) => {
   if (!userId) return false;
@@ -528,6 +788,10 @@ const getShopStateSnapshot = () => ({
 const emitNewsUpdated = (reason = 'updated') => {
   newsVersion += 1;
   io.emit('newsUpdated', { reason, version: newsVersion });
+};
+
+const emitFeedbackUpdated = (payload) => {
+  io.emit('feedbackUpdated', payload || {});
 };
 
 const emitShopUpdated = (reason) => {
@@ -751,11 +1015,7 @@ const checkAchievements = (user) => {
   return changed;
 };
 
-loadUsers();
-loadServers();
-loadMessages();
-loadShopState();
-loadNews();
+await loadState();
 
 setInterval(() => {
   let persistNeeded = false;
@@ -810,12 +1070,22 @@ const emitServersUpdated = (reason) => {
   io.emit('serversUpdated');
 };
 
+const emitVoiceUpdated = (channelId) => {
+  const channelMap = participants.get(channelId);
+  const count = channelMap ? channelMap.size : 0;
+  io.emit('voiceUpdated', { channelId, count });
+};
+
+const emitChannelsUpdated = (payload) => {
+  logInfo('channelsUpdated', payload?.action, payload?.channelId || '');
+  io.emit('channelsUpdated', payload || {});
+};
+
 const emitUserUpdated = (userId) => {
   const user = findUserById(userId);
   if (!user) return;
   const payload = toPublicUser(user);
   io.to(`user:${userId}`).emit('user:updated', payload);
-  io.to(`user:${userId}`).emit('serversUpdated', null);
 };
 
 const emitUserUpdatedToAll = (userId) => {
@@ -832,6 +1102,7 @@ const removeFromChannel = (channelId, userId) => {
   channelMap.delete(userId);
   emitPeerLeft(channelId, userId);
   emitServersUpdated('voice:leave');
+  emitVoiceUpdated(channelId);
   if (channelMap.size === 0) {
     participants.delete(channelId);
     sessionStarts.delete(channelId);
@@ -901,6 +1172,7 @@ const removeSocketFromAllVoiceChannels = (socketId) => {
         if (set.size === 0) {
           channelMap.delete(userId);
           removeFromChannel(channelId, userId);
+          statsStore?.trackVoiceLeave(userId, channelId);
         }
       }
     }
@@ -917,21 +1189,38 @@ const findSocketId = (channelId, userId) => {
 };
 
 io.on('connection', (socket) => {
+  statsStore?.trackSocketConnect(socket.id);
+
   socket.on('auth:identify', ({ userId }) => {
     if (!userId) return;
     socket.data.userId = userId;
     socket.data.authUserId = userId;
     socket.join(`user:${userId}`);
     const isFirstSocket = addUserSocket(userId, socket.id);
+    const identifyUser = findUserById(userId);
+    const username = identifyUser?.username || String(userId);
+    socket.data.username = username;
+    statsStore?.trackSocketIdentify(socket.id, userId, username);
     if (isFirstSocket) {
-      const user = findUserById(userId);
-      if (user) {
-        user.status = 'ONLINE';
+      if (identifyUser) {
+        identifyUser.status = 'ONLINE';
         emitUserUpdatedToAll(userId);
         emitServersUpdated('presence:online');
       }
     }
     logInfo('socket identify', userId, socket.id);
+  });
+
+  socket.on('stats:identify', ({ userId }) => {
+    if (!userId) return;
+    const authId = socket.data.userId || socket.data.authUserId;
+    if (authId && authId !== userId) return;
+    const user = findUserById(userId);
+    if (!user) return;
+    socket.data.userId = userId;
+    socket.data.authUserId = userId;
+    socket.data.username = user.username || socket.data.username;
+    statsStore?.trackSocketIdentify(socket.id, userId, user.username || String(userId));
   });
 
   socket.on('voice:join', ({ channelId, user }) => {
@@ -943,12 +1232,14 @@ io.on('connection', (socket) => {
       const shouldRemove = removeVoiceSocket(previousChannelId, user.id, socket.id);
       if (shouldRemove) {
         removeFromChannel(previousChannelId, user.id);
+        statsStore?.trackVoiceLeave(user.id, previousChannelId);
       }
     }
     socket.join(roomName(channelId));
     socket.data.userId = user.id;
     socket.data.voiceChannelId = channelId;
     addVoiceSocket(channelId, user.id, socket.id);
+    statsStore?.trackVoiceJoin(user.id, channelId);
 
     const channelMap = getChannelMap(channelId);
     if (!sessionStarts.has(channelId)) {
@@ -984,6 +1275,7 @@ io.on('connection', (socket) => {
       state: channelMap.get(user.id)?.state || defaultState()
     });
     emitServersUpdated('voice:join');
+    emitVoiceUpdated(channelId);
   });
 
   socket.on('voice:leave', ({ channelId, userId }) => {
@@ -994,6 +1286,7 @@ io.on('connection', (socket) => {
     const shouldRemove = removeVoiceSocket(cid, uid, socket.id);
     if (shouldRemove) {
       removeFromChannel(cid, uid);
+      statsStore?.trackVoiceLeave(uid, cid);
     }
     if (socket.data.voiceChannelId === cid) {
       socket.data.voiceChannelId = null;
@@ -1002,6 +1295,7 @@ io.on('connection', (socket) => {
 
   socket.on('voice:state', ({ channelId, userId, state }) => {
     if (!channelId || !userId || !state) return;
+    if (isRateLimited(`${userId}:voiceState`, 2, 1000)) return;
     const channelMap = getChannelMap(channelId);
     const entry = channelMap.get(userId);
     if (!entry) return;
@@ -1017,6 +1311,8 @@ io.on('connection', (socket) => {
 
   socket.on('music:update', ({ channelId, state }) => {
     if (!channelId || !state) return;
+    const userId = socket.data.userId || socket.data.authUserId;
+    if (userId && isRateLimited(`${userId}:music`, 2, 1000)) return;
     musicStates.set(channelId, state);
     io.to(roomName(channelId)).emit('music:updated', { channelId, state });
   });
@@ -1039,40 +1335,84 @@ io.on('connection', (socket) => {
     io.to(targetSocketId).emit('webrtc:ice', { channelId, toUserId, fromUserId, candidate });
   });
 
-  socket.on('disconnect', () => {
-    const userId = socket.data.userId || socket.data.authUserId;
-    if (socket.data.voiceChannelId && userId) {
-      const channelId = socket.data.voiceChannelId;
-      const shouldRemove = removeVoiceSocket(channelId, userId, socket.id);
-      if (shouldRemove) {
-        removeFromChannel(channelId, userId);
+    socket.on('disconnect', () => {
+      const userId = socket.data.userId || socket.data.authUserId;
+      if (socket.data.voiceChannelId && userId) {
+        const channelId = socket.data.voiceChannelId;
+        const shouldRemove = removeVoiceSocket(channelId, userId, socket.id);
+        if (shouldRemove) {
+          removeFromChannel(channelId, userId);
+          statsStore?.trackVoiceLeave(userId, channelId);
+        }
+      } else {
+        removeSocketFromAllVoiceChannels(socket.id);
       }
-    } else {
-      removeSocketFromAllVoiceChannels(socket.id);
-    }
 
-    if (userId) {
-      const isOffline = removeUserSocket(userId, socket.id);
-      if (isOffline) {
-        const user = findUserById(userId);
-        if (user) {
-          user.status = 'OFFLINE';
-          user.lastActiveAt = Date.now();
+      statsStore?.trackSocketDisconnect(socket.id);
+
+      if (userId) {
+        const isOffline = removeUserSocket(userId, socket.id);
+        if (isOffline) {
+          const user = findUserById(userId);
+          if (user) {
+            user.status = 'OFFLINE';
+            user.lastActiveAt = Date.now();
           emitUserUpdatedToAll(userId);
           emitServersUpdated('presence:offline');
         }
       }
-    }
-  });
+      }
+    });
 
   socket.on('channel:join', ({ channelId }) => {
     if (!channelId) return;
     socket.join(`channel:${channelId}`);
+    const userId = socket.data.userId || socket.data.authUserId;
+    if (userId) {
+      const location = findChannelLocation(channelId);
+      statsStore?.trackJoinChannel(userId, channelId, location.server?.id || null);
+    }
   });
 
   socket.on('channel:leave', ({ channelId }) => {
     if (!channelId) return;
     socket.leave(`channel:${channelId}`);
+    const userId = socket.data.userId || socket.data.authUserId;
+    if (userId) {
+      statsStore?.trackJoinChannel(userId, null, null);
+    }
+  });
+
+    socket.on('message:send', async (payload, ack) => {
+      try {
+        const { channelId, authorId, content, attachments, replyToId } = payload || {};
+        if (!authorId || !channelId) {
+          if (typeof ack === 'function') ack({ ok: false, error: 'INVALID_MESSAGE' });
+          return;
+        }
+        if (typeof content === 'string' && content.length > MAX_MESSAGE_LENGTH) {
+          if (typeof ack === 'function') ack({ ok: false, error: 'MESSAGE_TOO_LARGE' });
+          return;
+        }
+        const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+        const contentText = typeof content === 'string' ? content.trim() : '';
+        if (!contentText && !hasAttachments) {
+          if (typeof ack === 'function') ack({ ok: false, error: 'EMPTY_MESSAGE', code: 'EMPTY_MESSAGE' });
+          return;
+        }
+        const hasText = contentText.length > 0;
+        const allowEmpty = !hasText && hasAttachments;
+        const guard = checkAndRecordMessage({ userId: authorId, text: content, allowEmpty });
+        if (!guard.ok) {
+          if (typeof ack === 'function') ack({ ok: false, error: guard.body?.code || 'RATE_LIMIT', ...guard.body });
+          return;
+        }
+        const msg = await sendMessageInternal({ channelId, authorId, content, attachments, replyToId });
+        if (typeof ack === 'function') ack({ ok: true, message: msg });
+      } catch (err) {
+        logWarn('socket message:send failed', err?.message || err);
+        if (typeof ack === 'function') ack({ ok: false, error: 'SERVER_ERROR' });
+    }
   });
 });
 
@@ -1112,6 +1452,7 @@ app.post('/auth/register', (req, res) => {
 
   users.push(user);
   persistUsers();
+  statsStore?.onRegister(user.id, Date.now(), user.username);
   logInfo('register', username, user.id);
   return res.json(toPublicUser(user));
 });
@@ -1160,7 +1501,30 @@ app.post('/auth/logout', (req, res) => {
 
 app.get('/users/:id', (req, res) => {
   const user = findUserById(req.params.id);
-  if (!user) return res.status(404).json({ error: 'USER_NOT_FOUND' });
+  if (!user) {
+    const unknownName = 'Unknown';
+    const stub = {
+      id: req.params.id,
+      username: unknownName,
+      discriminator: '0000',
+      status: 'OFFLINE',
+      lastActiveAt: new Date().toISOString(),
+      friends: [],
+      pendingServerInvitations: [],
+      dmChannelIds: [],
+      avatarUrl: `https://ui-avatars.com/api/?name=${encodeURIComponent(unknownName)}&background=64748b&color=fff&size=256`,
+      coins: 0,
+      inventory: [],
+      level: 1,
+      xp: 0,
+      badges: [],
+      stats: defaultStats(),
+      unlockedAchievementIds: [],
+      isDeveloper: false,
+      settings: defaultSettings(unknownName)
+    };
+    return res.json(toPublicUser(stub));
+  }
   return res.json(toPublicUser(user));
 });
 
@@ -1264,6 +1628,7 @@ app.post('/servers', (req, res) => {
   server.channels.push(channel);
   servers.push(server);
   persistServers();
+  statsStore?.trackJoinServer(userId, server.id);
   logInfo('server created', server.id, name, 'by', user.username);
   emitUserUpdated(userId);
   return res.json(server);
@@ -1300,6 +1665,7 @@ app.post('/servers/:serverId/channels', (req, res) => {
   persistServers();
   logInfo('channel created', channel.id, 'server', serverId);
   server.memberIds.forEach((id) => emitUserUpdated(id));
+  emitChannelsUpdated({ serverId, channelId: channel.id, action: 'create', channel });
   return res.json(channel);
 });
 
@@ -1360,6 +1726,7 @@ app.patch('/servers/:serverId/channels/:channelId', (req, res) => {
   persistServers();
   logInfo('channel updated', channelId);
   server.memberIds.forEach((id) => emitUserUpdated(id));
+  emitChannelsUpdated({ serverId, channelId, action: 'update', channel });
   return res.json(channel);
 });
 
@@ -1371,6 +1738,7 @@ app.delete('/servers/:serverId/channels/:channelId', (req, res) => {
   persistServers();
   logInfo('channel deleted', channelId);
   server.memberIds.forEach((id) => emitUserUpdated(id));
+  emitChannelsUpdated({ serverId, channelId, action: 'delete' });
   return res.json({ ok: true });
 });
 
@@ -1382,6 +1750,9 @@ app.post('/servers/:serverId/invite', (req, res) => {
   const targetUser = findUserById(targetUserId);
 
   if (!fromUser || !targetUser) return res.status(404).json({ error: 'USER_NOT_FOUND' });
+  if (isRateLimited(`${fromUserId}:invite`, 3, 1000)) {
+    return res.status(429).json({ error: 'RATE_LIMIT' });
+  }
 
   if (!targetUser.pendingServerInvitations) targetUser.pendingServerInvitations = [];
   targetUser.pendingServerInvitations.push({
@@ -1405,6 +1776,9 @@ app.post('/servers/:serverId/inviteByUsername', (req, res) => {
   const targetUser = username ? findUserByUsername(username) : null;
 
   if (!fromUser || !targetUser) return res.status(404).json({ error: 'USER_NOT_FOUND' });
+  if (isRateLimited(`${fromUserId}:invite`, 3, 1000)) {
+    return res.status(429).json({ error: 'RATE_LIMIT' });
+  }
 
   if (!targetUser.pendingServerInvitations) targetUser.pendingServerInvitations = [];
   targetUser.pendingServerInvitations.push({
@@ -1440,6 +1814,7 @@ app.post('/serverInvites/:inviteId/respond', (req, res) => {
     if (server && !server.memberIds.includes(userId)) {
       server.memberIds.push(userId);
       persistServers();
+      statsStore?.trackJoinServer(userId, invite.serverId);
       emitUserUpdated(userId);
       if (invite.inviterId) emitUserUpdated(invite.inviterId);
       server.memberIds.forEach((id) => emitUserUpdated(id));
@@ -1453,148 +1828,123 @@ app.post('/serverInvites/:inviteId/respond', (req, res) => {
 });
 
 // --- Messages ---
-app.get('/channels/:channelId/messages', (req, res) => {
+app.get('/channels/:channelId/messages', async (req, res) => {
   const { channelId } = req.params;
-  return res.json(getChannelMessages(channelId));
+  const { limit, before } = req.query;
+  const result = await getChannelMessages(channelId, limit, before);
+  if (limit !== undefined || before !== undefined) {
+    return res.json(result);
+  }
+  return res.json(result.messages);
 });
 
-app.get('/channels/:channelId/messages/around/:messageId', (req, res) => {
+app.get('/channels/:channelId/messages/around/:messageId', async (req, res) => {
   const { channelId, messageId } = req.params;
   const limit = Math.max(2, Math.min(100, Number(req.query.limit) || 30));
-  const list = getChannelMessages(channelId);
-  const index = list.findIndex((m) => m.id === messageId);
-  if (index === -1) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
-  const half = Math.floor(limit / 2);
-  const before = list.slice(Math.max(0, index - half), index);
-  const after = list.slice(index + 1, index + 1 + half);
-  return res.json({ before, target: list[index], after });
+  const result = await messageStore.getMessagesAround(channelId, messageId, limit);
+  if (!result?.target) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
+  return res.json(result);
 });
 
-app.get('/channels/:channelId/messages/search', (req, res) => {
+app.get('/channels/:channelId/messages/search', async (req, res) => {
   const { channelId } = req.params;
-  const q = String(req.query.q || '').toLowerCase();
+  const q = String(req.query.q || '').trim();
   const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
   if (!q) return res.json([]);
-  const list = getChannelMessages(channelId);
-  const results = list.filter((m) => !m.deletedAt && (m.content || '').toLowerCase().includes(q));
-  return res.json(results.slice(0, limit));
+  const results = await messageStore.searchChannelMessages(channelId, q, limit);
+  return res.json(results);
 });
 
-app.get('/messages/search', (req, res) => {
-  const q = String(req.query.q || '').toLowerCase();
+app.get('/messages/search', async (req, res) => {
+  const q = String(req.query.q || '').trim();
   const userId = String(req.query.userId || '');
   const limit = Math.max(1, Math.min(300, Number(req.query.limit) || 100));
   if (!q || !userId) return res.json([]);
   const visibleServers = servers.filter((s) => (s.memberIds || []).includes(userId));
-  const channelIds = new Set();
-  visibleServers.forEach((s) => (s.channels || []).forEach((c) => channelIds.add(c.id)));
-  const results = [];
-  for (const channelId of channelIds) {
-    const list = getChannelMessages(channelId);
-    for (const msg of list) {
-      if (msg.deletedAt) continue;
-      if ((msg.content || '').toLowerCase().includes(q)) {
-        const location = findChannelLocation(channelId);
-        results.push({
-          message: msg,
-          channelId,
-          channelName: location.channel?.name || channelId,
-          serverId: location.server?.id || null,
-          serverName: location.server?.name || null
-        });
-        if (results.length >= limit) break;
-      }
-    }
-    if (results.length >= limit) break;
-  }
-  return res.json(results);
+  const serverIds = visibleServers.map((s) => s.id);
+  const results = await messageStore.searchMessagesGlobal(serverIds, q, limit);
+  return res.json(results.map((entry) => {
+    const location = findChannelLocation(entry.channelId);
+    return {
+      message: entry.message,
+      channelId: entry.channelId,
+      channelName: location.channel?.name || entry.channelId,
+      serverId: location.server?.id || entry.serverId || null,
+      serverName: location.server?.name || null
+    };
+  }));
 });
 
-app.post('/channels/:channelId/messages', (req, res) => {
+app.post('/channels/:channelId/messages', async (req, res) => {
   const { channelId } = req.params;
   const { authorId, content, attachments, replyToId } = req.body || {};
-  if (!authorId || (!content && (!attachments || attachments.length === 0))) {
-    return res.status(400).json({ error: 'INVALID_MESSAGE' });
+  if (typeof content === 'string' && content.length > MAX_MESSAGE_LENGTH) {
+    return res.status(413).json({ error: 'MESSAGE_TOO_LARGE' });
+  }
+  const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+  const contentText = typeof content === 'string' ? content.trim() : '';
+  if (!authorId || (!contentText && !hasAttachments)) {
+    return res.status(400).json({ error: 'EMPTY_MESSAGE', code: 'EMPTY_MESSAGE' });
+  }
+  const hasText = typeof content === 'string' && content.trim().length > 0;
+  const allowEmpty = !hasText && hasAttachments;
+  const guard = checkAndRecordMessage({ userId: authorId, text: content, allowEmpty });
+  if (!guard.ok) {
+    const code = guard.body?.code || 'RATE_LIMIT';
+    return res.status(guard.status || 429).json({ error: code, ...guard.body });
   }
 
-  const author = findUserById(authorId);
-  if (author) {
-    author.stats = author.stats || defaultStats();
-    author.stats.messagesSent += 1;
-    awardXp(author, 10);
-    checkAchievements(author);
-    persistUsers();
-    emitUserUpdated(author.id);
-  }
-
-  const msg = {
-    id: generateId(),
-    channelId,
-    authorId,
-    content: content || '',
-    attachments: attachments || [],
-    replyToId,
-    reactions: {},
-    editHistory: [],
-    editedAt: null,
-    deletedAt: null,
-    deletedBy: null,
-    pinned: false,
-    pinnedAt: null,
-    createdAt: new Date().toISOString()
-  };
-
-  if (!messagesByChannel[channelId]) messagesByChannel[channelId] = [];
-  messagesByChannel[channelId].push(msg);
-  persistMessages();
-
-  io.to(`channel:${channelId}`).emit('message:new', { channelId, message: msg });
-  io.to(`channel:${channelId}`).emit('messages:changed', { channelId, messages: messagesByChannel[channelId] });
+  const msg = await sendMessageInternal({ channelId, authorId, content, attachments, replyToId });
   return res.json(msg);
 });
 
-app.patch('/channels/:channelId/messages/:messageId', (req, res) => {
+app.patch('/channels/:channelId/messages/:messageId', async (req, res) => {
   const { channelId, messageId } = req.params;
   const { content, userId } = req.body || {};
-  const list = getChannelMessages(channelId);
-  const msg = list.find((m) => m.id === messageId);
+  const msg = await messageStore.getMessageById(messageId);
   if (!msg) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
   if (!canModifyMessage(userId, msg)) return res.status(403).json({ error: 'FORBIDDEN' });
   const nextContent = content ?? msg.content;
+  if (typeof nextContent === 'string' && nextContent.length > MAX_MESSAGE_LENGTH) {
+    return res.status(413).json({ error: 'MESSAGE_TOO_LARGE' });
+  }
   if (typeof nextContent === 'string' && nextContent !== msg.content) {
     msg.editHistory = Array.isArray(msg.editHistory) ? msg.editHistory : [];
     msg.editHistory.push({ content: msg.content || '', editedAt: Date.now() });
     msg.content = nextContent;
     msg.editedAt = Date.now();
   }
-  persistMessages();
+  await messageStore.updateMessage(messageId, msg);
   io.to(`channel:${channelId}`).emit('message:updated', { channelId, message: msg });
-  io.to(`channel:${channelId}`).emit('messages:changed', { channelId, messages: list });
+  const latest = await messageStore.getMessages({ channelId, limit: 50 });
+  io.to(`channel:${channelId}`).emit('messages:changed', { channelId, messages: latest.messages });
   return res.json(msg);
 });
 
-app.delete('/channels/:channelId/messages/:messageId', (req, res) => {
+app.delete('/channels/:channelId/messages/:messageId', async (req, res) => {
   const { channelId, messageId } = req.params;
   const { userId } = req.body || {};
-  const list = getChannelMessages(channelId);
-  const msg = list.find((m) => m.id === messageId);
+  const msg = await messageStore.getMessageById(messageId);
   if (!msg) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
   if (!canModifyMessage(userId, msg)) return res.status(403).json({ error: 'FORBIDDEN' });
   msg.content = '';
   msg.attachments = [];
   msg.deletedAt = Date.now();
   msg.deletedBy = userId || null;
-  persistMessages();
+  await messageStore.updateMessage(messageId, msg);
   io.to(`channel:${channelId}`).emit('message:deleted', { channelId, messageId, deletedAt: msg.deletedAt, deletedBy: msg.deletedBy });
-  io.to(`channel:${channelId}`).emit('messages:changed', { channelId, messages: messagesByChannel[channelId] });
+  const latest = await messageStore.getMessages({ channelId, limit: 50 });
+  io.to(`channel:${channelId}`).emit('messages:changed', { channelId, messages: latest.messages });
   return res.json({ ok: true });
 });
 
-app.post('/channels/:channelId/messages/:messageId/reactions', (req, res) => {
+app.post('/channels/:channelId/messages/:messageId/reactions', async (req, res) => {
   const { channelId, messageId } = req.params;
   const { userId, emoji } = req.body || {};
-  const list = getChannelMessages(channelId);
-  const msg = list.find((m) => m.id === messageId);
+  if (userId && isRateLimited(`${userId}:reaction`, 5, 1000)) {
+    return res.status(429).json({ error: 'RATE_LIMIT' });
+  }
+  const msg = await messageStore.getMessageById(messageId);
   if (!msg) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
   if (!emoji || !userId) return res.status(400).json({ error: 'INVALID_REACTION' });
 
@@ -1606,25 +1956,23 @@ app.post('/channels/:channelId/messages/:messageId/reactions', (req, res) => {
   } else {
     msg.reactions[emoji].push(userId);
   }
-  persistMessages();
+  await messageStore.updateMessage(messageId, msg);
   io.to(`channel:${channelId}`).emit('message:reaction', { channelId, messageId, reactions: msg.reactions });
-  io.to(`channel:${channelId}`).emit('messages:changed', { channelId, messages: list });
+  const latest = await messageStore.getMessages({ channelId, limit: 50 });
+  io.to(`channel:${channelId}`).emit('messages:changed', { channelId, messages: latest.messages });
   return res.json(msg);
 });
 
-app.get('/channels/:channelId/pins', (req, res) => {
+app.get('/channels/:channelId/pins', async (req, res) => {
   const { channelId } = req.params;
-  const list = getChannelMessages(channelId);
-  const pins = list.filter((m) => m.pinned || m.pinnedAt);
-  pins.sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0));
+  const pins = await messageStore.getPinnedMessages(channelId);
   return res.json(pins);
 });
 
-app.post('/channels/:channelId/pins', (req, res) => {
+app.post('/channels/:channelId/pins', async (req, res) => {
   const { channelId } = req.params;
   const { userId, messageId, pinned } = req.body || {};
-  const list = getChannelMessages(channelId);
-  const msg = list.find((m) => m.id === messageId);
+  const msg = await messageStore.getMessageById(messageId);
   if (!msg) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
   const user = userId ? findUserById(userId) : null;
   if (!user || (!user.isDeveloper && msg.authorId !== userId)) {
@@ -1633,11 +1981,129 @@ app.post('/channels/:channelId/pins', (req, res) => {
   const shouldPin = pinned !== false;
   msg.pinned = shouldPin;
   msg.pinnedAt = shouldPin ? Date.now() : null;
-  persistMessages();
+  await messageStore.updateMessage(messageId, msg);
   io.to(`channel:${channelId}`).emit('channel:pinsUpdated', { channelId });
   io.to(`channel:${channelId}`).emit('message:updated', { channelId, message: msg });
-  io.to(`channel:${channelId}`).emit('messages:changed', { channelId, messages: list });
+  const latest = await messageStore.getMessages({ channelId, limit: 50 });
+  io.to(`channel:${channelId}`).emit('messages:changed', { channelId, messages: latest.messages });
   return res.json(msg);
+});
+
+// --- Feedback ---
+app.get('/api/feedback', async (req, res) => {
+  const { type, status, q, limit, offset, sort } = req.query || {};
+  const data = await feedbackStore.listFeedback({
+    type: typeof type === 'string' && FEEDBACK_TYPES.has(type) ? type : undefined,
+    status: typeof status === 'string' && FEEDBACK_STATUSES.has(status) ? status : undefined,
+    q: typeof q === 'string' ? q : undefined,
+    limit: typeof limit === 'string' ? Number(limit) : undefined,
+    offset: typeof offset === 'string' ? Number(offset) : undefined,
+    sort: typeof sort === 'string' && sort === 'old' ? 'old' : 'new'
+  });
+  return res.json(data);
+});
+
+app.get('/api/feedback/:id', async (req, res) => {
+  const { id } = req.params;
+  const item = await feedbackStore.getFeedbackById(id);
+  if (!item) return res.status(404).json({ error: 'NOT_FOUND' });
+  const comments = await feedbackStore.listComments(id);
+  return res.json({ item, comments });
+});
+
+app.post('/api/feedback', async (req, res) => {
+  const user = requireUser(req, res);
+  if (!user) return;
+  const { type, title, body } = req.body || {};
+  if (!type || !FEEDBACK_TYPES.has(type)) {
+    return res.status(400).json({ error: 'INVALID_TYPE' });
+  }
+  const safeTitle = typeof title === 'string' ? title.trim() : '';
+  const safeBody = typeof body === 'string' ? body.trim() : '';
+  if (safeTitle.length < 2 || safeTitle.length > 80) {
+    return res.status(400).json({ error: 'INVALID_TITLE' });
+  }
+  if (safeBody.length < 2 || safeBody.length > 2000) {
+    return res.status(400).json({ error: 'INVALID_BODY' });
+  }
+  if (isRateLimited(`${user.id}:feedback`, 1, 30000)) {
+    return res.status(429).json({ error: 'RATE_LIMIT' });
+  }
+  const now = Date.now();
+  const entry = {
+    id: generateId(),
+    type,
+    status: 'new',
+    title: safeTitle,
+    body: safeBody,
+    authorId: user.id,
+    authorName: user.settings?.nickname || user.username || user.id,
+    authorAvatarUrl: user.avatarUrl || null,
+    createdAt: now,
+    updatedAt: now
+  };
+  await feedbackStore.createFeedback(entry);
+  emitFeedbackUpdated({ type: 'created', id: entry.id });
+  return res.json(entry);
+});
+
+app.patch('/api/feedback/:id/status', async (req, res) => {
+  const user = requireDevUser(req, res);
+  if (!user) return;
+  const { id } = req.params;
+  const { status } = req.body || {};
+  if (!status || !FEEDBACK_STATUSES.has(status)) {
+    return res.status(400).json({ error: 'INVALID_STATUS' });
+  }
+  const existing = await feedbackStore.getFeedbackById(id);
+  if (!existing) return res.status(404).json({ error: 'NOT_FOUND' });
+  const updatedAt = Date.now();
+  await feedbackStore.updateFeedbackStatus(id, status, updatedAt);
+  emitFeedbackUpdated({ type: 'status', id, status });
+  return res.json({ ok: true });
+});
+
+app.delete('/api/feedback/:id', async (req, res) => {
+  const user = requireDevUser(req, res);
+  if (!user) return;
+  const { id } = req.params;
+  await feedbackStore.deleteFeedback(id);
+  emitFeedbackUpdated({ type: 'deleted', id });
+  return res.json({ ok: true });
+});
+
+app.post('/api/feedback/:id/comments', async (req, res) => {
+  const user = requireUser(req, res);
+  if (!user) return;
+  const { id } = req.params;
+  const { body } = req.body || {};
+  const safeBody = typeof body === 'string' ? body.trim() : '';
+  if (safeBody.length < 2 || safeBody.length > 1000) {
+    return res.status(400).json({ error: 'INVALID_BODY' });
+  }
+  const existing = await feedbackStore.getFeedbackById(id);
+  if (!existing) return res.status(404).json({ error: 'NOT_FOUND' });
+  const comment = {
+    id: generateId(),
+    feedbackId: id,
+    authorId: user.id,
+    authorName: user.settings?.nickname || user.username || user.id,
+    authorAvatarUrl: user.avatarUrl || null,
+    body: safeBody,
+    createdAt: Date.now()
+  };
+  await feedbackStore.addComment(comment);
+  emitFeedbackUpdated({ type: 'comment', id });
+  return res.json(comment);
+});
+
+app.delete('/api/feedback/:id/comments/:commentId', async (req, res) => {
+  const user = requireDevUser(req, res);
+  if (!user) return;
+  const { commentId } = req.params;
+  await feedbackStore.deleteComment(commentId);
+  emitFeedbackUpdated({ type: 'comment:deleted', id: req.params.id });
+  return res.json({ ok: true });
 });
 
 // --- News ---

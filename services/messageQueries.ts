@@ -5,42 +5,62 @@ import type { Message } from '../types';
 
 export const useChannelMessages = (channelId: string) => {
   const queryClient = useQueryClient();
+  const sortMessages = (list: Message[]) => {
+    const map = new Map<string, Message>();
+    list.forEach((msg) => {
+      if (!msg?.id) return;
+      map.set(msg.id, msg);
+    });
+    const items = Array.from(map.values());
+    items.sort((a, b) => {
+      const ta = Date.parse(a.createdAt || '') || 0;
+      const tb = Date.parse(b.createdAt || '') || 0;
+      if (ta !== tb) return ta - tb;
+      return a.id.localeCompare(b.id);
+    });
+    return items;
+  };
 
   useEffect(() => {
     if (!channelId) return;
+    const updateList = (updater: (list: Message[]) => Message[]) => {
+      queryClient.setQueryData(['messages', channelId], (prev: any) => {
+        const list = Array.isArray(prev?.messages) ? prev.messages : Array.isArray(prev) ? prev : [];
+        const next = sortMessages(updater(list));
+        return {
+          messages: next,
+          nextCursor: prev?.nextCursor ?? null
+        };
+      });
+    };
+
     const unsubChanged = backend.subscribe(`messagesChanged:${channelId}`, (msgs: Message[]) => {
-      queryClient.setQueryData(['messages', channelId], msgs);
+      const normalized = sortMessages(Array.isArray(msgs) ? msgs : []);
+      const nextCursor = normalized.length
+        ? `${Math.min(...normalized.map((m) => new Date(m.createdAt).getTime()))}:${normalized[0]?.id || ''}`
+        : null;
+      queryClient.setQueryData(['messages', channelId], { messages: normalized, nextCursor });
     });
     const unsubNew = backend.subscribe(`message:${channelId}`, (msg: Message) => {
-      queryClient.setQueryData(['messages', channelId], (prev: Message[] | undefined) => {
-        const list = Array.isArray(prev) ? prev : [];
+      updateList((list) => {
         if (list.some((item) => item.id === msg.id)) return list;
         return [...list, msg];
       });
     });
     const unsubUpdated = backend.subscribe(`messageUpdated:${channelId}`, (msg: Message) => {
-      queryClient.setQueryData(['messages', channelId], (prev: Message[] | undefined) => {
-        const list = Array.isArray(prev) ? prev : [];
-        return list.map((item) => (item.id === msg.id ? { ...item, ...msg } : item));
-      });
+      updateList((list) => list.map((item) => (item.id === msg.id ? { ...item, ...msg } : item)));
     });
     const unsubDeleted = backend.subscribe(`messageDeleted:${channelId}`, (payload: { messageId: string; deletedAt?: number; deletedBy?: string }) => {
-      queryClient.setQueryData(['messages', channelId], (prev: Message[] | undefined) => {
-        const list = Array.isArray(prev) ? prev : [];
-        return list.map((item) =>
+      updateList((list) =>
+        list.map((item) =>
           item.id === payload.messageId
             ? { ...item, content: '', attachments: [], deletedAt: payload.deletedAt || Date.now(), deletedBy: payload.deletedBy || null }
             : item
-        );
-      });
+        )
+      );
     });
     const unsubReaction = backend.subscribe(`messageReaction:${channelId}`, (payload: { messageId: string; reactions?: any }) => {
-      queryClient.setQueryData(['messages', channelId], (prev: Message[] | undefined) => {
-        const list = Array.isArray(prev) ? prev : [];
-        return list.map((item) =>
-          item.id === payload.messageId ? { ...item, reactions: payload.reactions || {} } : item
-        );
-      });
+      updateList((list) => list.map((item) => (item.id === payload.messageId ? { ...item, reactions: payload.reactions || {} } : item)));
     });
     return () => {
       unsubChanged();
@@ -53,7 +73,7 @@ export const useChannelMessages = (channelId: string) => {
 
   return useQuery({
     queryKey: ['messages', channelId],
-    queryFn: () => backend.getMessages(channelId),
+    queryFn: () => backend.getMessages(channelId, { limit: 50 }),
     staleTime: 20000,
     refetchOnWindowFocus: false
   });

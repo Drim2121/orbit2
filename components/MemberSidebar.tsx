@@ -1,5 +1,5 @@
 
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { User, UserStatus } from '../types';
 import { translations } from '../translations';
 import { backend } from '../services/backend';
@@ -8,10 +8,11 @@ interface MemberSidebarProps {
   lang: 'en' | 'ru';
   members: User[];
   onOpenProfile: (user: User) => void;
+  className?: string;
 }
 
 // Fixed: Moved MemberItem out and defined as React.FC to handle key prop correctly in TS and improve performance
-const MemberItem: React.FC<{ member: User; lang: 'en' | 'ru'; onOpenProfile: (user: User) => void }> = ({ member, lang, onOpenProfile }) => {
+const MemberItem: React.FC<{ member: User; lang: 'en' | 'ru'; onOpenProfile: (user: User) => void; speaking: boolean }> = ({ member, lang, onOpenProfile, speaking }) => {
   const frame = member.activeFrameId ? backend.getShopItemById(member.activeFrameId) : null;
   const banner = member.activeBannerId ? backend.getShopItemById(member.activeBannerId) : null;
   
@@ -37,6 +38,9 @@ const MemberItem: React.FC<{ member: User; lang: 'en' | 'ru'; onOpenProfile: (us
           <img src={member.avatarUrl} alt={member.username} className="w-full h-full object-cover rounded-full" />
         </div>
         <div className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-orbit-800 ${member.status === UserStatus.ONLINE ? 'bg-green-500' : 'bg-gray-500'}`} />
+        {speaking && (
+          <div className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-orbit-800 bg-orbit-accent animate-pulse" />
+        )}
       </div>
       
       <div className="flex-1 min-w-0 z-10">
@@ -61,14 +65,26 @@ const MemberItem: React.FC<{ member: User; lang: 'en' | 'ru'; onOpenProfile: (us
   );
 };
 
-export const MemberSidebar: React.FC<MemberSidebarProps> = ({ lang, members, onOpenProfile }) => {
+export const MemberSidebar: React.FC<MemberSidebarProps> = ({ lang, members, onOpenProfile, className }) => {
   const t = translations[lang];
+  const [speakingTick, setSpeakingTick] = useState(0);
 
   const onlineMembers = members.filter(m => m.status !== UserStatus.OFFLINE);
   const offlineMembers = members.filter(m => m.status === UserStatus.OFFLINE);
 
+  useEffect(() => {
+    const unsub = backend.subscribe?.('voiceSpeakingUpdated', () => {
+      setSpeakingTick((v) => v + 1);
+    });
+    return () => {
+      if (typeof unsub === 'function') unsub();
+    };
+  }, []);
+
+  const rootClassName = className ?? 'w-60 bg-orbit-800 border-l border-orbit-700 hidden lg:flex flex-col h-full overflow-hidden';
+
   return (
-    <div className="w-60 bg-orbit-800 border-l border-orbit-700 hidden lg:flex flex-col h-full overflow-hidden">
+    <div className={rootClassName}>
       <div className="h-12 border-b border-orbit-700 flex items-center px-4 shrink-0">
         <h3 className="text-xs font-black text-gray-500 uppercase tracking-widest">{t.members}</h3>
       </div>
@@ -79,7 +95,15 @@ export const MemberSidebar: React.FC<MemberSidebarProps> = ({ lang, members, onO
               {t.online} — {onlineMembers.length}
             </h4>
             <div className="space-y-0.5">
-              {onlineMembers.map(m => <MemberItem key={m.id} member={m} lang={lang} onOpenProfile={onOpenProfile} />)}
+              {onlineMembers.map(m => (
+                <MemberItem
+                  key={m.id}
+                  member={m}
+                  lang={lang}
+                  onOpenProfile={onOpenProfile}
+                  speaking={Boolean((backend as any).getVoiceSpeaking?.(m.id))}
+                />
+              ))}
             </div>
           </div>
         )}
@@ -90,7 +114,15 @@ export const MemberSidebar: React.FC<MemberSidebarProps> = ({ lang, members, onO
               {t.offline} — {offlineMembers.length}
             </h4>
             <div className="space-y-0.5 opacity-60">
-              {offlineMembers.map(m => <MemberItem key={m.id} member={m} lang={lang} onOpenProfile={onOpenProfile} />)}
+              {offlineMembers.map(m => (
+                <MemberItem
+                  key={m.id}
+                  member={m}
+                  lang={lang}
+                  onOpenProfile={onOpenProfile}
+                  speaking={Boolean((backend as any).getVoiceSpeaking?.(m.id))}
+                />
+              ))}
             </div>
           </div>
         )}

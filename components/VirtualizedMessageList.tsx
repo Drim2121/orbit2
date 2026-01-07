@@ -8,6 +8,7 @@ type VirtualizedMessageListProps<T> = {
   renderItem: (item: T, index: number) => React.ReactNode;
   estimatedItemSize?: number;
   listRef?: React.RefObject<VariableSizeList>;
+  sizeMapRef?: React.MutableRefObject<Map<string, number>>;
   outerRef?: React.Ref<HTMLDivElement>;
   onScroll?: (scrollOffset: number) => void;
   initialScrollOffset?: number;
@@ -44,8 +45,10 @@ const createRow = <T,>() => {
     const { items, renderItem, setSize, itemKey } = data;
     const rowRef = useRef<HTMLDivElement>(null);
     const item = items[index];
+    const itemKeyValue = item ? itemKey(item, index) : `missing-${index}`;
 
     useLayoutEffect(() => {
+      if (!item) return;
       const el = rowRef.current;
       if (!el) return;
       const measure = () => {
@@ -57,11 +60,14 @@ const createRow = <T,>() => {
       const observer = new ResizeObserver(() => measure());
       observer.observe(el);
       return () => observer.disconnect();
-    }, [index, itemKey(item, index), item, setSize, itemKey]);
+    }, [index, itemKeyValue, item, setSize, itemKey]);
 
+    if (!item) {
+      return <div style={{ ...style, width: '100%', minWidth: 0 }} />;
+    }
     return (
       <div style={{ ...style, width: '100%', minWidth: 0 }}>
-        <div ref={rowRef}>{renderItem(item, index)}</div>
+        <div ref={rowRef} className="w-full box-border">{renderItem(item, index)}</div>
       </div>
     );
   });
@@ -74,26 +80,43 @@ export const VirtualizedMessageList = <T,>({
   renderItem,
   estimatedItemSize = 80,
   listRef,
+  sizeMapRef,
   outerRef,
   onScroll,
   initialScrollOffset,
   onScrollOffsetChange,
   className
 }: VirtualizedMessageListProps<T>) => {
-  const sizeMap = useRef(new Map<string, number>());
+  const internalSizeMapRef = useRef(new Map<string, number>());
+  const sizeMap = sizeMapRef ?? internalSizeMapRef;
   const innerListRef = useRef<VariableSizeList>(null);
   const resolvedListRef = listRef || innerListRef;
+  const resetStateRef = useRef<{ raf: number | null; index: number | null }>({ raf: null, index: null });
 
   const setSize = (index: number, size: number) => {
-    const key = itemKey(items[index], index);
+    const item = items[index];
+    if (!item) return;
+    const key = itemKey(item, index);
     const prev = sizeMap.current.get(key);
-    if (prev === size) return;
+    if (prev !== undefined && Math.abs(prev - size) <= 1) return;
     sizeMap.current.set(key, size);
-    resolvedListRef.current?.resetAfterIndex(index);
+    const state = resetStateRef.current;
+    if (state.index === null || index < state.index) {
+      state.index = index;
+    }
+    if (state.raf != null) return;
+    state.raf = window.requestAnimationFrame(() => {
+      const startIndex = resetStateRef.current.index ?? 0;
+      resetStateRef.current.index = null;
+      resetStateRef.current.raf = null;
+      resolvedListRef.current?.resetAfterIndex(startIndex, true);
+    });
   };
 
   const getSize = (index: number) => {
-    const key = itemKey(items[index], index);
+    const item = items[index];
+    if (!item) return estimatedItemSize;
+    const key = itemKey(item, index);
     return sizeMap.current.get(key) || estimatedItemSize;
   };
 
@@ -103,6 +126,16 @@ export const VirtualizedMessageList = <T,>({
   );
 
   const Row = useMemo(() => createRow<T>(), []);
+
+  React.useEffect(() => {
+    return () => {
+      const raf = resetStateRef.current.raf;
+      if (raf != null) {
+        window.cancelAnimationFrame(raf);
+        resetStateRef.current.raf = null;
+      }
+    };
+  }, []);
 
   return (
     <div className="h-full w-full min-w-0 overflow-x-hidden">
@@ -119,7 +152,8 @@ export const VirtualizedMessageList = <T,>({
             itemSize={getSize}
             itemKey={(index, data) => {
               const item = data.items[index] as any;
-              if (item?.id) return item.id;
+              if (!item) return `missing-${index}`;
+              if (item?.key) return item.key;
               return itemKey(item, index);
             }}
             estimatedItemSize={estimatedItemSize}
@@ -128,7 +162,7 @@ export const VirtualizedMessageList = <T,>({
               if (typeof onScrollOffsetChange !== 'function') return;
               const el = (outerRef as React.RefObject<HTMLDivElement> | undefined)?.current;
               if (!el) return;
-              const atBottom = el.scrollHeight - (el.scrollTop + el.clientHeight) < 8;
+              const atBottom = el.scrollHeight - (el.scrollTop + el.clientHeight) < 24;
               onScrollOffsetChange(scrollOffset, atBottom);
             }}
             itemData={data}

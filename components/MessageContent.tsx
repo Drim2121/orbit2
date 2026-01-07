@@ -90,7 +90,7 @@ export const MessageContent: React.FC<MessageContentProps> = ({ content, onOpenI
                 <LazyImage
                   src={url}
                   alt="link preview"
-                  imgClassName="max-w-full max-h-[240px] rounded-md h-auto"
+                  imgClassName="block max-w-full max-h-[240px] rounded-md h-auto"
                   onClick={() => onOpenImage?.(url)}
                 />
               ) : (

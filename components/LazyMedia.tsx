@@ -4,11 +4,14 @@ type LazyImageProps = {
   src: string;
   alt?: string;
   className?: string;
+  style?: React.CSSProperties;
   imgClassName?: string;
   onClick?: () => void;
+  onLoad?: (img?: HTMLImageElement) => void;
+  onError?: () => void;
 };
 
-export const LazyImage: React.FC<LazyImageProps> = ({ src, alt, className, imgClassName, onClick }) => {
+export const LazyImage: React.FC<LazyImageProps> = ({ src, alt, className, style, imgClassName, onClick, onLoad, onError }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [isVisible, setIsVisible] = useState(false);
   const [isLoaded, setIsLoaded] = useState(false);
@@ -36,7 +39,7 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src, alt, className, imgCl
   }, []);
 
   return (
-    <div ref={containerRef} className={className}>
+    <div ref={containerRef} className={className} style={style}>
       {!isLoaded && (
         <div className={`${imgClassName || ''} bg-orbit-800/60 animate-pulse rounded-lg`} />
       )}
@@ -45,7 +48,14 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src, alt, className, imgCl
           src={src}
           alt={alt || ''}
           loading="lazy"
-          onLoad={() => setIsLoaded(true)}
+          onLoad={(event) => {
+            setIsLoaded(true);
+            onLoad?.(event.currentTarget);
+          }}
+          onError={() => {
+            setIsLoaded(true);
+            onError?.();
+          }}
           onClick={onClick}
           className={`${imgClassName || ''} ${isLoaded ? 'opacity-100' : 'opacity-0'} transition-opacity`}
         />

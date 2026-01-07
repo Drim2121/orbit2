@@ -4,8 +4,18 @@ services:
       context: ./server
     env_file:
       - .env
+    environment:
+      STATE_FILE: /app/data/state.json
+      DB_FILE: /app/data/orbit2.sqlite
+      DEV_ADMIN_TOKEN: dev-change-me
+      DEV_STATS_ENABLED: "true"
+      STATS_DB_FILE: /app/data/stats.sqlite
     ports:
       - "3001:3001"
+    volumes:
+      - ./data:/app/data
+      - ./data/uploads:/app/uploads
+    restart: unless-stopped
   frontend:
     build:
       context: .
@@ -16,9 +26,59 @@ services:
         VITE_TURN_URL: ${VITE_TURN_URL}
         VITE_TURN_USER: ${VITE_TURN_USER}
         VITE_TURN_PASS: ${VITE_TURN_PASS}
+        VITE_DEV_ADMIN_TOKEN: ${VITE_DEV_ADMIN_TOKEN}
     env_file:
       - .env
     ports:
       - "5173:80"
     depends_on:
       - backend
+    restart: unless-stopped
+  livekit:
+    image: livekit/livekit-server:v1.7.2
+    command: --config /etc/livekit/livekit.yaml
+    env_file:
+      - .env
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "50000-50100:50000-50100/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit/livekit.yaml:ro
+    restart: unless-stopped
+  coturn:
+    image: coturn/coturn:4.6.3-r3
+    command:
+      - "-n"
+      - "--log-file=stdout"
+      - "--realm=dorbita.ru"
+      - "--fingerprint"
+      - "--no-cli"
+      - "--no-tlsv1"
+      - "--no-tlsv1_1"
+      - "--no-udp-relay"
+      - "--min-port=49160"
+      - "--max-port=49200"
+      - "--user=${TURN_USER}:${TURN_PASS}"
+    ports:
+      - "3478:3478/udp"
+      - "5349:5349/tcp"
+    restart: unless-stopped
+  voice-proxy:
+    image: caddy:2.8
+    ports:
+    - "7880:7880"
+    - "7881:7881"
+    - "7882:7882/udp"
+    - "50000-50100:50000-50100/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - livekit
+    restart: unless-stopped
+volumes:
+  orbit2_data:
+  caddy_data:
+  caddy_config:
